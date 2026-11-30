@@ -49,6 +49,9 @@ typedef struct arwe_server arwe_server_t;
 /* Cria e prepara o servidor (não abre socket ainda). */
 arwe_server_t *arwe_server_create(void);
 
+/* Ativa/desativa cache-busting nativo (?v=<crc32>) e validacao de query no Cache-Control. */
+void arwe_server_set_cache_busting(arwe_server_t *s, int enabled);
+
 /* Adiciona uma rota estática à tabela em memória. `path` deve ser uma
    string estável (o servidor não copia). */
 int arwe_server_add_route(arwe_server_t *s, const char *path,
