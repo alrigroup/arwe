@@ -90,10 +90,10 @@ static int gw_register_single_route(int fd, const char *name, const char *path,
   if (ar_ipc_send_frame(fd, IPC_REGISTER, payload, (uint32_t)len + 1) != 0)
     return -1;
 
-  unsigned char type = 0;
+  int type = 0;
   char ack[128];
   uint32_t alen = sizeof(ack);
-  if (ar_ipc_recv_frame(fd, (int *)&type, ack, &alen) != 0)
+  if (ar_ipc_recv_frame(fd, &type, ack, &alen) != 0)
     return -1;
   if (type != IPC_ACK)
     return -1;
