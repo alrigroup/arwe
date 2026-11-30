@@ -51,6 +51,8 @@ typedef struct {
     size_t      method_len;
     const char *path;
     size_t      path_len;
+    const char *query;
+    size_t      query_len;
     const char *version;
     size_t      version_len;
 

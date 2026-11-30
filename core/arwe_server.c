@@ -64,6 +64,9 @@ struct arwe_server {
     int queue_tail;
     int queue_count;
     void *workers[ARWE_SERVER_WORKERS];
+    int cache_busting;
+    uint8_t *owned_htmls[16];
+    int owned_html_count;
 };
 
 static const char *cache_header(arwe_cache_t c) {
@@ -84,6 +87,10 @@ arwe_server_t *arwe_server_create(void) {
     s->queue_mutex = ar_mutex_create();
     s->queue_cond = ar_cond_create();
     return s;
+}
+
+void arwe_server_set_cache_busting(arwe_server_t *s, int enabled) {
+    if (s) s->cache_busting = enabled ? 1 : 0;
 }
 
 int arwe_server_set_notfound_route(arwe_server_t *s, const arwe_route_t *route) {
@@ -118,6 +125,74 @@ int arwe_server_add_route(arwe_server_t *s, const char *path,
     return 0;
 }
 
+static uint8_t *rewrite_html_cache_bust(const uint8_t *html, size_t html_len,
+                                        const arwe_server_t *s,
+                                        size_t *out_len) {
+    if (!html || html_len == 0 || !s || !s->cache_busting) return NULL;
+    size_t cap = html_len + 1024;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) return NULL;
+
+    size_t pos = 0;
+    size_t i = 0;
+    while (i < html_len) {
+        if ((html[i] == '"' || html[i] == '\'') && i + 2 < html_len && html[i + 1] == '/') {
+            char quote = (char)html[i];
+            size_t start = i + 1;
+            size_t end = start;
+            while (end < html_len && html[end] != quote && html[end] != '?' &&
+                   html[end] != '#' && html[end] != '\n' && html[end] != '\r') {
+                end++;
+            }
+            size_t plen = end - start;
+            const arwe_route_t *matched = NULL;
+            if (plen > 1 && end < html_len && html[end] == quote) {
+                for (int r = 0; r < s->route_count; r++) {
+                    const char *rp = s->routes[r].path;
+                    if (!rp) continue;
+                    if (s->routes[r].content_type &&
+                        strstr(s->routes[r].content_type, "text/html") != NULL) {
+                        continue;
+                    }
+                    if (strlen(rp) == plen && memcmp(rp, html + start, plen) == 0) {
+                        matched = &s->routes[r];
+                        break;
+                    }
+                }
+            }
+            if (matched) {
+                char ver[16];
+                uint32_t crc = arwe_crc32(matched->data, matched->size);
+                int vlen = snprintf(ver, sizeof(ver), "?v=%08x", crc);
+                size_t needed = pos + 1 + plen + (size_t)vlen + 1;
+                if (needed > cap) {
+                    cap = needed * 2;
+                    uint8_t *nb = (uint8_t *)realloc(out, cap);
+                    if (!nb) { free(out); return NULL; }
+                    out = nb;
+                }
+                out[pos++] = (uint8_t)quote;
+                memcpy(out + pos, html + start, plen);
+                pos += plen;
+                memcpy(out + pos, ver, (size_t)vlen);
+                pos += (size_t)vlen;
+                out[pos++] = (uint8_t)quote;
+                i = end + 1;
+                continue;
+            }
+        }
+        if (pos + 2 > cap) {
+            cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(out, cap);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+        }
+        out[pos++] = html[i++];
+    }
+    *out_len = pos;
+    return out;
+}
+
 int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                            const uint8_t *arweb, size_t arweb_len) {
     if (!s || !unit || !arweb) return -1;
@@ -131,33 +206,13 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                        strcmp(route, "/notfound") == 0 ||
                        strcmp(route, "/404") == 0 ||
                        strcmp(route, "404") == 0);
+    const uint8_t *app_html_data = NULL;
+    size_t app_html_size = 0;
 
     for (int i = 0; i < n; i++) {
         if (strcmp(views[i].name, "app.html") == 0) {
-            if (is_404_unit) {
-                arwe_route_t nf;
-                nf.path = "/404";
-                nf.data = views[i].data;
-                nf.size = views[i].size;
-                nf.content_type = "text/html; charset=utf-8";
-                nf.cache = ARWE_CACHE_NO_CACHE;
-                arwe_server_set_notfound_route(s, &nf);
-                arwe_server_add_route(s, "/notfound", views[i].data, views[i].size,
-                                      "text/html; charset=utf-8",
-                                      ARWE_CACHE_NO_CACHE);
-                arwe_server_add_route(s, "/404", views[i].data, views[i].size,
-                                      "text/html; charset=utf-8",
-                                      ARWE_CACHE_NO_CACHE);
-            } else {
-                arwe_server_add_route(s, strdup(route), views[i].data, views[i].size,
-                                      "text/html; charset=utf-8",
-                                      ARWE_CACHE_NO_CACHE);
-                if (strcmp(route, "/") == 0) {
-                    arwe_server_add_route(s, "/", views[i].data, views[i].size,
-                                          "text/html; charset=utf-8",
-                                          ARWE_CACHE_NO_CACHE);
-                }
-            }
+            app_html_data = views[i].data;
+            app_html_size = views[i].size;
         } else if (strcmp(views[i].name, "mod/main.wasm") == 0) {
             snprintf(wasm_route, sizeof(wasm_route), "/mod/%s.wasm", unit->name);
             arwe_server_add_route(s, "/mod/main.wasm", views[i].data,
@@ -251,6 +306,39 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
     snprintf(arweb_route, sizeof(arweb_route), "/%s.arweb", unit->name);
     arwe_server_add_route(s, strdup(arweb_route), arweb, arweb_len,
                           "application/octet-stream", ARWE_CACHE_NO_CACHE);
+
+    /* Registra app.html por ultimo para que cache_busting conheca todos os assets montados */
+    if (app_html_data && app_html_size > 0) {
+        size_t rw_len = 0;
+        uint8_t *rw_html = rewrite_html_cache_bust(app_html_data, app_html_size, s, &rw_len);
+        if (rw_html && s->owned_html_count < 16) s->owned_htmls[s->owned_html_count++] = rw_html;
+        const uint8_t *final_html = rw_html ? rw_html : app_html_data;
+        size_t final_len = rw_html ? rw_len : app_html_size;
+        if (is_404_unit) {
+            arwe_route_t nf;
+            nf.path = "/404";
+            nf.data = final_html;
+            nf.size = final_len;
+            nf.content_type = "text/html; charset=utf-8";
+            nf.cache = ARWE_CACHE_NO_CACHE;
+            arwe_server_set_notfound_route(s, &nf);
+            arwe_server_add_route(s, "/notfound", final_html, final_len,
+                                  "text/html; charset=utf-8",
+                                  ARWE_CACHE_NO_CACHE);
+            arwe_server_add_route(s, "/404", final_html, final_len,
+                                  "text/html; charset=utf-8",
+                                  ARWE_CACHE_NO_CACHE);
+        } else {
+            arwe_server_add_route(s, strdup(route), final_html, final_len,
+                                  "text/html; charset=utf-8",
+                                  ARWE_CACHE_NO_CACHE);
+            if (strcmp(route, "/") == 0) {
+                arwe_server_add_route(s, "/", final_html, final_len,
+                                      "text/html; charset=utf-8",
+                                      ARWE_CACHE_NO_CACHE);
+            }
+        }
+    }
     return 0;
 }
 
@@ -417,11 +505,16 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             continue;
         }
 
+        const char *clean_path = req.path;
+        size_t clean_len = req.path_len;
+        const char *query = req.query;
+        size_t query_len = req.query_len;
+
         /* Match Route */
-        arwe_route_t *r = find_route(s, req.path, req.path_len);
+        arwe_route_t *r = find_route(s, clean_path, clean_len);
         if (!r) {
             /* SPA Fallback: If route has no file extension (e.g. /restrict-area), serve root index.html */
-            if (!memchr(req.path, '.', req.path_len)) {
+            if (!memchr(clean_path, '.', clean_len)) {
                 r = find_route(s, "/", 1);
                 if (!r) r = find_route(s, "", 0);
                 if (!r) r = find_route(s, "/index.html", 11);
@@ -461,9 +554,31 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             continue;
         }
 
+        /* Cache policy: if cache_busting is active, only serve immutable when ?v=<crc32> matches */
+        arwe_cache_t eff_cache = r->cache;
+        if (s->cache_busting && r->cache == ARWE_CACHE_IMMUTABLE) {
+            char expected_v[16];
+            uint32_t crc = arwe_crc32(r->data, r->size);
+            int ev_len = snprintf(expected_v, sizeof(expected_v), "v=%08x", crc);
+            int matched_v = 0;
+            if (query && ev_len > 0 && query_len >= (size_t)ev_len) {
+                for (size_t qi = 0; qi + (size_t)ev_len <= query_len; qi++) {
+                    if ((qi == 0 || query[qi - 1] == '&') &&
+                        memcmp(query + qi, expected_v, (size_t)ev_len) == 0 &&
+                        (qi + (size_t)ev_len == query_len || query[qi + (size_t)ev_len] == '&')) {
+                        matched_v = 1;
+                        break;
+                    }
+                }
+            }
+            if (!matched_v) {
+                eff_cache = ARWE_CACHE_NO_CACHE;
+            }
+        }
+
         /* ETag match for 304 */
         char etag[16];
-        int has_etag = (r->cache == ARWE_CACHE_NO_CACHE && etag_of(r->data, r->size, etag, sizeof(etag)) == 0);
+        int has_etag = (eff_cache == ARWE_CACHE_NO_CACHE && etag_of(r->data, r->size, etag, sizeof(etag)) == 0);
         int not_modified = 0;
 
         if (has_etag) {
@@ -488,7 +603,7 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
         } else {
             size_t hlen = build_head(hbuf, sizeof(hbuf), 200, "OK",
                                      r->content_type, r->size,
-                                     r->cache, keep_alive, has_etag ? etag : NULL);
+                                     eff_cache, keep_alive, has_etag ? etag : NULL);
             if (send_all(fd, hbuf, hlen) < 0) { ar_socket_close(fd); return; }
             if (!is_head && r->size > 0) {
                 if (send_all(fd, r->data, r->size) < 0) { ar_socket_close(fd); return; }
