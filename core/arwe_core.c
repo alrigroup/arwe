@@ -314,6 +314,8 @@ int arwe_mount(arwe_app_t *app) {
     /* 2. carrega cada unit .arweb em memória (validado) e monta o server */
     arwe_server_t *server = arwe_server_create();
     if (!server) return -1;
+    arwe_server_set_cache_busting(
+        server, arwe_config_get_bool(app, "app", "cache_busting", 0));
 
     int loaded = 0;
     for (int i = 0; i < arwe_config_unit_count(app); i++) {

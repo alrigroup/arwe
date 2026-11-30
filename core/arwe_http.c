@@ -170,6 +170,8 @@ int arwe_http_parse(arwe_http_req_t *req, const char *buf, size_t len) {
         const char *qmark = memchr(pa, '?', (size_t)(p - pa));
         req->path = pa;
         req->path_len = qmark ? (size_t)(qmark - pa) : (size_t)(p - pa);
+        req->query = qmark ? (qmark + 1) : NULL;
+        req->query_len = qmark ? (size_t)(p - (qmark + 1)) : 0;
         p++; /* pula espaço */
 
         req->version = p;
