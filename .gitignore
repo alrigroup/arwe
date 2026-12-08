@@ -8,3 +8,4 @@ build/
 *.tmp
 *.log
 .DS_Store
+/arwe_build
