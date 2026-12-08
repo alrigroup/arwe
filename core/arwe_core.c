@@ -20,19 +20,19 @@
 #include "arwe_gateway.h"
 #include "arwe_pack.h"
 #include "arwe_server.h"
+#include "arwe_api.h"
 #include "arwe_internal.h"
 
 #define ARWE_APP_MAX_NAME 63
 
-static arwe_server_t *g_active_server = NULL;
-
+#ifndef _WIN32
+/* Handler de terminação: apenas operações async-signal-safe. Não chamar
+ * mutex/join/HAL aqui — o kernel recolhe fds, memfds selados e threads. */
 static void on_sigterm(int sig) {
     (void)sig;
-    if (g_active_server) {
-        arwe_server_stop(g_active_server);
-    }
     _exit(0);
 }
+#endif
 
 static int file_exists(const char *path) {
     if (!path) return 0;
@@ -56,7 +56,12 @@ arwe_app_t *arwe_app_new(const char *name) {
 }
 
 void arwe_app_free(arwe_app_t *app) {
-    if (app) free(app);
+    if (app) {
+        /* Se o servidor de API AF_UNIX estiver ativo, sinaliza a parada antes
+         * de liberar o app (evita estado global apontando para memória livre). */
+        arwe_api_stop(app);
+        free(app);
+    }
 }
 
 const char *arwe_app_name(const arwe_app_t *app) {
@@ -82,8 +87,23 @@ const char *arwe_config_last_error(const arwe_app_t *app) {
 int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     if (!u || !cfg) return -1;
 
-    char sect[sizeof("unit:") + ARWE_UNIT_MAX_NAME + 1];
+    char sect[sizeof("client:") + ARWE_UNIT_MAX_NAME + 1];
     snprintf(sect, sizeof(sect), "unit:%s", u->name);
+    if (arwe_cfg_find_def(cfg, sect, "source", NULL) == NULL &&
+        arwe_cfg_find_def(cfg, sect, "route", NULL) == NULL) {
+        char csect[sizeof("client:") + ARWE_UNIT_MAX_NAME + 1];
+        snprintf(csect, sizeof(csect), "client:%s", u->name);
+        if (arwe_cfg_find_def(cfg, csect, "source", NULL) != NULL ||
+            arwe_cfg_find_def(cfg, csect, "route", NULL) != NULL) {
+            snprintf(sect, sizeof(sect), "%s", csect);
+        } else {
+            snprintf(csect, sizeof(csect), "server:%s", u->name);
+            if (arwe_cfg_find_def(cfg, csect, "source", NULL) != NULL ||
+                arwe_cfg_find_def(cfg, csect, "route", NULL) != NULL) {
+                snprintf(sect, sizeof(sect), "%s", csect);
+            }
+        }
+    }
 
     const char *src = arwe_cfg_find_def(cfg, sect, "source", "");
     const char *entry = arwe_cfg_find_def(cfg, sect, "entry", "main.arhtml");
@@ -120,9 +140,11 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
         snprintf(u->route, sizeof(u->route), "/%s", u->name);
     } else if (u->route[0] != '/') {
         /* garante "/" à frente (ex: route=regras -> /regras) */
-        char tmp[ARWE_UNIT_MAX_ENTRY + 1];
-        snprintf(tmp, sizeof(tmp), "/%s", u->route);
-        snprintf(u->route, sizeof(u->route), "%s", tmp);
+        size_t rl = strlen(u->route);
+        if (rl > sizeof(u->route) - 2) rl = sizeof(u->route) - 2;
+        memmove(u->route + 1, u->route, rl);
+        u->route[0] = '/';
+        u->route[rl + 1] = '\0';
     }
 
     u->obfuscate = (strcmp(obf, "yes") == 0 || strcmp(obf, "true") == 0);
@@ -167,8 +189,15 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     }
 
     if (u->lang_count == 0) {
-        snprintf(cfg->error, sizeof(cfg->error), "unit:%s missing 'compile.lang'", u->name);
-        return -1;
+        /* Default seguro: unidades sem compile.lang explícito assumem JS. */
+        if (ARWE_UNIT_MAX_LANGS > 0) {
+            memcpy(u->langs[0], "js", 2);
+            u->langs[0][2] = '\0';
+            u->lang_count = 1;
+        } else {
+            snprintf(cfg->error, sizeof(cfg->error), "unit:%s missing 'compile.lang'", u->name);
+            return -1;
+        }
     }
 
     return 0;
@@ -179,22 +208,30 @@ int arwe_config_parse_buffer(arwe_app_t *app, const char *buf, size_t len) {
     int rc = arwe_cfg_parse(&app->cfg, buf, len);
     if (rc != 0) return rc;
 
-    /* deriva as units [unit:<nome>] e preenche cada uma */
+    /* deriva as units [unit:<nome>], [client:<nome>] e [server:<nome>] */
     int unit_count = 0;
     for (int i = 0; i < app->cfg.count && unit_count < ARWE_CFG_MAX_SECTIONS; i++) {
         const arwe_cfg_entry_t *e = &app->cfg.entries[i];
+        const char *uname = NULL;
         if (strncmp(e->section, "unit:", 5) == 0 && e->section[5] != '\0') {
+            uname = e->section + 5;
+        } else if (strncmp(e->section, "client:", 7) == 0 && e->section[7] != '\0') {
+            uname = e->section + 7;
+        } else if (strncmp(e->section, "server:", 7) == 0 && e->section[7] != '\0') {
+            uname = e->section + 7;
+        }
+        if (uname) {
             /* só entra na primeira chave de cada seção */
             int seen = 0;
             for (int j = 0; j < unit_count; j++) {
-                if (strcmp(app->units[j].name, e->section + 5) == 0) { seen = 1; break; }
+                if (strcmp(app->units[j].name, uname) == 0) { seen = 1; break; }
             }
             if (!seen) {
                 arwe_unit_t *u = &app->units[unit_count++];
                 memset(u, 0, sizeof(*u));
-                size_t nl = strlen(e->section + 5);
+                size_t nl = strlen(uname);
                 if (nl > ARWE_UNIT_MAX_NAME) nl = ARWE_UNIT_MAX_NAME;
-                memcpy(u->name, e->section + 5, nl);
+                memcpy(u->name, uname, nl);
                 u->name[nl] = '\0';
             }
         }
@@ -365,7 +402,6 @@ int arwe_mount(arwe_app_t *app) {
     const char *bind = arwe_config_get(app, "app", "bind", "127.0.0.1");
     int port = arwe_config_get_int(app, "app", "port", 3001);
 
-    g_active_server = server;
 #ifndef _WIN32
     signal(SIGTERM, on_sigterm);
     signal(SIGINT, on_sigterm);
@@ -374,7 +410,6 @@ int arwe_mount(arwe_app_t *app) {
     arwe_gateway_start(app, server);
 
     int rc = arwe_server_run(server, bind, (uint16_t)port);
-    g_active_server = NULL;
     arwe_server_free(server);
     return rc;
 }

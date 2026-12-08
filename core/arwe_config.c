@@ -208,7 +208,9 @@ const char *arwe_cfg_find(const arwe_cfg_t *cfg, const char *section, const char
 const char *arwe_cfg_find_def(const arwe_cfg_t *cfg, const char *section,
                               const char *key, const char *def) {
     const char *v = arwe_cfg_find(cfg, section, key);
-    return v ? v : (def ? def : "");
+    if (v) return v;
+    if (def) return def;
+    return NULL;
 }
 
 int arwe_cfg_find_int(const arwe_cfg_t *cfg, const char *section, const char *key,

@@ -12,6 +12,10 @@
      config --validate <dir>
 */
 
+/* readlink/realpath são POSIX; declarados explicitamente para manter
+ * -std=c11 estrito (sem depender de -std=gnu11). */
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -306,7 +310,7 @@ static int cmd_serve(const char *dir) {
     char target_dir[1300];
     snprintf(target_dir, sizeof(target_dir), "%s", dir ? dir : ".");
 
-    char cfg[1300];
+    char cfg[1300 + 16];
     snprintf(cfg, sizeof(cfg), "%s/config.arwe", target_dir);
 
     /* If config.arwe not in target_dir, check next to executable */

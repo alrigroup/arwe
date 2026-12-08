@@ -193,6 +193,56 @@
 
     instantiate: function (name, imports) {
       return ARWE.load(name, imports).then(function (e) { return e; });
+    },
+
+    api: {
+      request: function (method, path, opts) {
+        var o = opts || {};
+        var hdrs = Object.assign({
+          'Accept': 'application/json',
+          'X-ALRI-Trace-ID': o.traceId || ('arwe-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8))
+        }, o.headers || {});
+        var fetchOpts = {
+          method: (method || 'GET').toUpperCase(),
+          headers: hdrs,
+          credentials: o.credentials || 'same-origin'
+        };
+        if (o.body !== undefined && o.body !== null) {
+          if (typeof o.body === 'object' && !(o.body instanceof Uint8Array)) {
+            hdrs['Content-Type'] = hdrs['Content-Type'] || 'application/json; charset=utf-8';
+            fetchOpts.body = JSON.stringify(o.body);
+          } else {
+            fetchOpts.body = o.body;
+          }
+        }
+        return fetch(path, fetchOpts).then(function (res) {
+          var ct = res.headers.get('content-type') || '';
+          if (ct.indexOf('application/json') !== -1) {
+            return res.json().then(function (data) {
+              if (!res.ok) {
+                var err = new Error(data && data.message ? data.message : ('HTTP ' + res.status));
+                err.status = res.status;
+                err.data = data;
+                throw err;
+              }
+              return data;
+            });
+          }
+          return res.text().then(function (txt) {
+            if (!res.ok) {
+              var err = new Error(txt || ('HTTP ' + res.status));
+              err.status = res.status;
+              throw err;
+            }
+            return txt;
+          });
+        });
+      }
+    },
+
+    rpc: function (endpoint, payload, opts) {
+      var o = Object.assign({}, opts || {}, { body: payload || {} });
+      return ARWE.api.request('POST', endpoint, o);
     }
   };
 

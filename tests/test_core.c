@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "arwe.h"
@@ -531,6 +532,52 @@ static void test_server(void) {
     printf("[server] stopped\n");
 }
 
+/* Extrai o blob Base64 do bootstrapper e confirma que o JS original
+ * continua presente de forma encapsulada (sem vazar em texto claro). */
+static int obf_payload_contains(const char *obf, const char *needle, size_t nlen) {
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const char *marker = "})('";
+    const char *start = strstr(obf, marker);
+    if (!start) return 0;
+    start += strlen(marker);
+    const char *end = strchr(start, '\'');
+    if (!end) return 0;
+    size_t n = (size_t)(end - start);
+    if (n == 0 || (n % 4) != 0) return 0;
+
+    int val[256];
+    for (int i = 0; i < 256; i++) val[i] = -1;
+    for (int i = 0; i < 64; i++) val[(unsigned char)tbl[i]] = i;
+
+    char *dec = (char *)malloc((n / 4) * 3 + 1);
+    if (!dec) return 0;
+    size_t di = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int a = val[(unsigned char)start[i]];
+        int b = val[(unsigned char)start[i + 1]];
+        int c = (start[i + 2] == '=') ? 0 : val[(unsigned char)start[i + 2]];
+        int d = (start[i + 3] == '=') ? 0 : val[(unsigned char)start[i + 3]];
+        if (a < 0 || b < 0 || c < 0 || d < 0) {
+            free(dec);
+            return 0;
+        }
+        uint32_t triple = (uint32_t)((a << 18) | (b << 12) | (c << 6) | d);
+        dec[di++] = (char)((triple >> 16) & 0xFFu);
+        if (start[i + 2] != '=') dec[di++] = (char)((triple >> 8) & 0xFFu);
+        if (start[i + 3] != '=') dec[di++] = (char)(triple & 0xFFu);
+    }
+    int found = 0;
+    for (size_t i = 0; nlen > 0 && i + nlen <= di; i++) {
+        if (memcmp(dec + i, needle, nlen) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    free(dec);
+    return found;
+}
+
 static void test_obfuscator(void) {
     printf("[obfuscator]\n");
 
@@ -551,10 +598,11 @@ static void test_obfuscator(void) {
         CHECK(strstr(obf_js, "Custom Unit License") != NULL, "contains custom copyright");
         CHECK(strstr(obf_js, "Comment line 1") == NULL, "strip single-line comment");
         CHECK(strstr(obf_js, "Multi line") == NULL, "strip multi-line comment");
-        CHECK(strstr(obf_js, "Hello world!") == NULL, "hex-escaped double-quoted string");
-        CHECK(strstr(obf_js, "secret123") == NULL, "hex-escaped single-quoted string");
-        CHECK(strstr(obf_js, "\\x48\\x65\\x6c\\x6c\\x6f") != NULL ||
-              strstr(obf_js, "\\x") != NULL, "contains \\x hex sequences");
+        CHECK(strstr(obf_js, "Hello world!") == NULL, "segredo duplo nao vaza em texto claro");
+        CHECK(strstr(obf_js, "secret123") == NULL, "segredo simples nao vaza em texto claro");
+        CHECK(strstr(obf_js, "atob") != NULL, "bootstrapper Base64 (atob) presente");
+        CHECK(obf_payload_contains(obf_js, "function hello", 14),
+              "payload Base64 decodifica para o JS original");
         free(obf_js);
     }
 

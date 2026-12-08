@@ -1,0 +1,33 @@
+{
+  "name": "arwe",
+  "bin": "arwe.arapp",
+  "version": "0.2.3",
+  "runtime": "native",
+  "entry": "arwe_build",
+  "platforms": {
+    "linux": {
+      "entry": "arwe_build"
+    },
+    "linux-x64": {
+      "entry": "arwe_build"
+    }
+  },
+  "build": {
+    "staging": "$ARCORE/.staging/$APP_NAME",
+    "steps": [
+      {
+        "name": "cc",
+        "cmd": "gcc -O2 -I. -Iinclude -Icore -I$ARCORE/include -I../alrios/src/platform/kernel -I../alrios/src/platform/core -o $STAGING/arwe_build tools/arwe_build.c core/arwe_core.c core/arwe_server.c core/arwe_http.c core/arwe_gateway.c core/arwe_builder.c core/arwe_obfuscator.c core/arwe_pack.c core/arwe_config.c core/arwe_api.c -L$ARCORE/lib -larkernel -larhal -larlog -lssl -lcrypto -lpthread"
+      },
+      {
+        "name": "header",
+        "cmd": "cp include/arwe.h $STAGING/arwe.h"
+      }
+    ]
+  },
+  "files": [
+    "arwe_build",
+    "arwe.h"
+  ],
+  "description": "Runtime Nativo Web e Servidor de Containers .arweb"
+}

@@ -59,12 +59,13 @@ arwe/
 
 ### 3.1 Compilation of the `arwe_build` Toolchain
 ```bash
-gcc -O2 \
+gcc -std=c11 -O2 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
   -I. -Iinclude -Icore -I../../ALRIOS/arkernel/include -I../../ALRIOS/arkernel/os/include \
   -o arwe_build \
   tools/arwe_build.c core/arwe_core.c core/arwe_server.c core/arwe_http.c \
-  core/arwe_gateway.c core/arwe_builder.c core/arwe_obfuscator.c core/arwe_pack.c core/arwe_config.c \
-  -L../../ALRIOS/arcore/lib -larkernel -lssl -lcrypto
+  core/arwe_gateway.c core/arwe_builder.c core/arwe_obfuscator.c core/arwe_pack.c \
+  core/arwe_config.c core/arwe_api.c \
+  -L../../ALRIOS/arcore/lib -larkernel -larhal -larlog -lssl -lcrypto
 ```
 
 ### 3.2 Building `.arweb` Containers from `config.arwe`
@@ -96,6 +97,11 @@ Autonomous AI Agents operating within this codebase must strictly observe these 
 - ❌ **NEVER read files from disk during request handling**: The `arwe_server` must serve payloads strictly using memory pointers obtained via `arwe_pack_index()`. Zero runtime disk calls are permitted.
 - ❌ **NEVER edit `.arweb` files with manual string replacement**: Containers must be serialized through `arwe_pack_build()` to maintain valid CRC32 digests and 48-byte section boundaries.
 - ❌ **NEVER exceed the anti-bomb parser bounds**: Configuration parsing enforces strict maximums (`ARWE_CFG_MAX_FILE = 64KB`, `ARWE_CFG_MAX_KEYS = 256`, `ARWE_CFG_MAX_SECTIONS = 16`).
+- ❌ **NEVER start the API AF_UNIX listener without peer authentication**: use `ar_ipc_unix_accept_authenticated` (SO_PEERCRED + ACL). The default socket must stay under `/run/alrios/arws/<sanitized-app>.sock`.
+- ❌ **NEVER fall back to an SPA for unknown routes**: the server returns 404 for unregistered paths; a catch-all 200 masks route bugs.
+- ❌ **NEVER call `arwe_server_stop` from a signal handler**: signal handlers must only `_exit(0)` (async-signal-safe); the kernel reclaims fds/memfds/threads.
+- ❌ **NEVER ship a malformed SemVer**: the manifest and `ARWE_VERSION` use three numeric parts without leading zeros (e.g. `0.2.3`, never `0.2.03`).
+- ❌ **NEVER serve static routes from disk at request time**: package them into a sealed memfd (`ar_memfd_create_sealed`) and let ARWS serve slices via `sendfile`.
 
 ---
 
