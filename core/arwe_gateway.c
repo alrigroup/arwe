@@ -8,9 +8,11 @@
 
 #include "arwe_gateway.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "ar_ipc.h"
 #include "aros_hal.h"
@@ -49,8 +51,15 @@ static void gateway_read_cfg(arwe_app_t *app, arwe_gw_cfg_t *cfg) {
       memcpy(cfg->host, gw, hl);
       cfg->host[hl] = '\0';
     }
-    int p = atoi(colon + 1);
-    cfg->port = (uint16_t)(p > 0 ? p : ARWE_GATEWAY_DEFAULT_PORT);
+    char *end = NULL;
+    errno = 0;
+    long p = strtol(colon + 1, &end, 10);
+    if (errno == 0 && end && end != colon + 1 && *end == '\0' &&
+        p > 0 && p <= 65535) {
+      cfg->port = (uint16_t)p;
+    } else {
+      cfg->port = ARWE_GATEWAY_DEFAULT_PORT;
+    }
   } else {
     snprintf(cfg->host, sizeof(cfg->host), "%s", gw);
     cfg->port = ARWE_GATEWAY_DEFAULT_PORT;
@@ -76,12 +85,12 @@ static int gw_register_single_route(int fd, const char *name, const char *path,
   if (cfg->route_rl[0]) {
     len = snprintf(payload, sizeof(payload),
                    "%s %s %s %s %s proxy=http://%s:%u type=proxy rl=%s", name,
-                   path, "GET", cfg->route_host, cfg->route_mode,
+                   path, "GET,HEAD", cfg->route_host, cfg->route_mode,
                    cfg->server_bind, cfg->server_port, cfg->route_rl);
   } else {
     len = snprintf(payload, sizeof(payload),
                    "%s %s %s %s %s proxy=http://%s:%u type=proxy", name, path,
-                   "GET", cfg->route_host, cfg->route_mode, cfg->server_bind,
+                   "GET,HEAD", cfg->route_host, cfg->route_mode, cfg->server_bind,
                    cfg->server_port);
   }
   if (len <= 0 || len >= (int)sizeof(payload))
@@ -116,16 +125,15 @@ static int gw_register_host_routes(int fd, const char *name, const char *host,
                                    const arwe_gw_cfg_t *cfg,
                                    arwe_server_t *server) {
   arwe_gw_cfg_t host_cfg = *cfg;
-  snprintf(host_cfg.route_host, sizeof(host_cfg.route_host), "%s", host);
+  snprintf(host_cfg.route_host, sizeof(host_cfg.route_host), "%.*s",
+           (int)(sizeof(host_cfg.route_host) - 1), host);
 
   /* Domínios localhost / *.localhost são ambientes de teste -> modo test */
   if (is_localhost_domain(host)) {
     snprintf(host_cfg.route_mode, sizeof(host_cfg.route_mode), "test");
   }
 
-  int registered_wildcard = 0;
-
-  /* 1. Se route.path no config.arwe for explícito (ex: '/*'), registra */
+  /* 1. Se route.path no config.arwe for explícito (ex: wildcard), registra */
   if (host_cfg.route_path[0] != '\0' &&
       strcmp(host_cfg.route_path, "none") != 0) {
     if (gw_register_single_route(fd, name, host_cfg.route_path, &host_cfg) ==
@@ -287,7 +295,7 @@ static void *gateway_thread(void *arg) {
 
   char name[64];
   snprintf(name, sizeof(name), "%s", arwe_app_name(app));
-  strncpy(g_app_name, name, sizeof(g_app_name) - 1);
+  snprintf(g_app_name, sizeof(g_app_name), "%s", name);
 
   printf("[arwe] gateway %s:%u (route %s host=%s)\n", cfg.host, cfg.port,
          cfg.route_path, cfg.route_host);

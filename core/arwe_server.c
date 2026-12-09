@@ -9,6 +9,7 @@
 #include "arwe_server.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,52 @@
 #include "arwe_http.h"
 #include "arwe_pack.h"
 #include "aros_hal.h"
+#include "ar_ipc.h"
+#include "alrios/fd_pass.h"
+
+#ifndef AROS_HAL_IO_ABI_VERSION
+#define AROS_HAL_IO_ABI_VERSION 1U
+#define AR_MEMFD_SEAL_ALL_IMMUTABLE 0x01U
+typedef struct ar_iovec {
+    const void *iov_base;
+    size_t      iov_len;
+} ar_iovec_t;
+ssize_t ar_socket_writev(int fd, const ar_iovec_t *iov, int iovcnt);
+int     ar_memfd_create_sealed(const char *name, const void *data, size_t len);
+#endif
+
+#ifndef AR_IPC_MEMFD_ABI_VERSION
+#define IPC_REGISTER_MEMFD       0x28
+#define AR_IPC_MEMFD_ABI_VERSION 1U
+#define AR_IPC_MEMFD_MAX_SLICES  128U
+#define AR_MEMFD_CACHE_NO_STORE  0U
+#define AR_MEMFD_CACHE_NO_CACHE  1U
+#define AR_MEMFD_CACHE_IMMUTABLE 2U
+#pragma pack(push, 1)
+typedef struct ar_ipc_memfd_slice {
+    char     route_path[128];
+    char     content_type[64];
+    uint64_t offset;
+    uint64_t size;
+    uint32_t crc32;
+    uint8_t  cache_policy;
+    uint8_t  is_notfound_fallback;
+    uint16_t reserved;
+} ar_ipc_memfd_slice_t;
+typedef struct ar_ipc_memfd_manifest {
+    uint32_t struct_version;
+    uint32_t struct_size;
+    char     app_name[64];
+    char     route_host[128];
+    char     route_mode[16];
+    char     rate_limit[32];
+    uint64_t total_memfd_size;
+    uint32_t slice_count;
+    uint32_t flags;
+    ar_ipc_memfd_slice_t slices[AR_IPC_MEMFD_MAX_SLICES];
+} ar_ipc_memfd_manifest_t;
+#pragma pack(pop)
+#endif
 
 #define ARWE_HTTP_MAX_REQUEST  (64 * 1024)
 
@@ -51,10 +98,14 @@ typedef struct {
 
 struct arwe_server {
     int listening_fd;
-    volatile int running;
+    atomic_int running;
+    atomic_int accepting;
+    atomic_int stop_requested;
     uint16_t port;
     arwe_route_t routes[ARWE_SERVER_MAX_ROUTES];
     int route_count;
+    int route_buckets[256];
+    int route_next[ARWE_SERVER_MAX_ROUTES];
     arwe_route_t notfound_route;
     int has_notfound_route;
     void *queue_mutex;
@@ -65,6 +116,9 @@ struct arwe_server {
     int queue_count;
     void *workers[ARWE_SERVER_WORKERS];
     int cache_busting;
+    char **owned_paths;
+    int owned_path_count;
+    int owned_path_cap;
     uint8_t *owned_htmls[16];
     int owned_html_count;
 };
@@ -80,12 +134,59 @@ static const char *cache_header(arwe_cache_t c) {
     }
 }
 
+static uint32_t fnv1a_hash(const char *s, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Equivalente C11 de strdup (POSIX não faz parte do padrão C11 estrito). */
+static char *arwe_strdup(const char *src) {
+    if (!src) return NULL;
+    size_t n = strlen(src) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, src, n);
+    return p;
+}
+
+/* Copia `src` para uma área de vida igual à do servidor. Usado por
+ * arwe_server_load_arweb() para rotas montadas a partir de nomes de unit,
+ * já que arwe_server_add_route() não copia o path. */
+static const char *server_own_path(arwe_server_t *s, const char *src) {
+    if (!s || !src) return NULL;
+    if (s->owned_path_count >= s->owned_path_cap) {
+        int ncap = s->owned_path_cap ? s->owned_path_cap * 2 : 32;
+        char **np = (char **)realloc(s->owned_paths, (size_t)ncap * sizeof(*np));
+        if (!np) return NULL;
+        s->owned_paths = np;
+        s->owned_path_cap = ncap;
+    }
+    char *dup = arwe_strdup(src);
+    if (!dup) return NULL;
+    s->owned_paths[s->owned_path_count++] = dup;
+    return dup;
+}
+
 arwe_server_t *arwe_server_create(void) {
     arwe_server_t *s = (arwe_server_t *)calloc(1, sizeof(*s));
     if (!s) return NULL;
+    atomic_init(&s->running, 0);
+    atomic_init(&s->accepting, 0);
+    atomic_init(&s->stop_requested, 0);
     s->listening_fd = -1;
     s->queue_mutex = ar_mutex_create();
     s->queue_cond = ar_cond_create();
+    if (!s->queue_mutex || !s->queue_cond) {
+        if (s->queue_mutex) ar_mutex_destroy(s->queue_mutex);
+        if (s->queue_cond) ar_cond_destroy(s->queue_cond);
+        free(s);
+        return NULL;
+    }
+    for (int i = 0; i < 256; i++) s->route_buckets[i] = -1;
+    for (int i = 0; i < ARWE_SERVER_MAX_ROUTES; i++) s->route_next[i] = -1;
     return s;
 }
 
@@ -104,24 +205,33 @@ int arwe_server_add_route(arwe_server_t *s, const char *path,
                           const uint8_t *data, size_t size,
                           const char *content_type, arwe_cache_t cache) {
     if (!s || !path || !data || size == 0) return -1;
+    size_t plen = strlen(path);
+    uint32_t bucket = fnv1a_hash(path, plen) & 255u;
+
     /* Evita registrar rotas duplicadas com mesmo path exato */
-    for (int i = 0; i < s->route_count; i++) {
-        if (s->routes[i].path && strcmp(s->routes[i].path, path) == 0) {
-            s->routes[i].data = data;
-            s->routes[i].size = size;
-            s->routes[i].content_type = content_type;
-            s->routes[i].cache = cache;
+    for (int idx = s->route_buckets[bucket]; idx >= 0; idx = s->route_next[idx]) {
+        if (s->routes[idx].path && strcmp(s->routes[idx].path, path) == 0) {
+            s->routes[idx].data = data;
+            s->routes[idx].size = size;
+            s->routes[idx].content_type = content_type;
+            s->routes[idx].cache = cache;
+            s->routes[idx].crc32 = arwe_crc32(data, size);
+            snprintf(s->routes[idx].etag, sizeof(s->routes[idx].etag), "\"%08x\"", s->routes[idx].crc32);
             return 0;
         }
     }
     if (s->route_count >= ARWE_SERVER_MAX_ROUTES) return -1;
-    arwe_route_t *r = &s->routes[s->route_count];
+    int new_idx = s->route_count++;
+    arwe_route_t *r = &s->routes[new_idx];
     r->path = path;
     r->data = data;
     r->size = size;
     r->content_type = content_type;
     r->cache = cache;
-    s->route_count++;
+    r->crc32 = arwe_crc32(data, size);
+    snprintf(r->etag, sizeof(r->etag), "\"%08x\"", r->crc32);
+    s->route_next[new_idx] = s->route_buckets[bucket];
+    s->route_buckets[bucket] = new_idx;
     return 0;
 }
 
@@ -162,7 +272,7 @@ static uint8_t *rewrite_html_cache_bust(const uint8_t *html, size_t html_len,
             }
             if (matched) {
                 char ver[16];
-                uint32_t crc = arwe_crc32(matched->data, matched->size);
+                uint32_t crc = matched->crc32;
                 int vlen = snprintf(ver, sizeof(ver), "?v=%08x", crc);
                 size_t needed = pos + 1 + plen + (size_t)vlen + 1;
                 if (needed > cap) {
@@ -218,50 +328,50 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
             arwe_server_add_route(s, "/mod/main.wasm", views[i].data,
                                   views[i].size, "application/wasm",
                                   ARWE_CACHE_IMMUTABLE);
-            arwe_server_add_route(s, strdup(wasm_route), views[i].data, views[i].size,
+            arwe_server_add_route(s, server_own_path(s, wasm_route), views[i].data, views[i].size,
                                   "application/wasm", ARWE_CACHE_IMMUTABLE);
         } else if (strcmp(views[i].name, "bundle.js") == 0 || strcmp(views[i].name, "main.js") == 0) {
             if (strcmp(route, "/") == 0) {
                 char unit_js[128];
                 snprintf(unit_js, sizeof(unit_js), "/%s.js", unit->name);
-                arwe_server_add_route(s, strdup(unit_js), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, unit_js), views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 arwe_server_add_route(s, "/bundle.js", views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 arwe_server_add_route(s, "/main.js", views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
             } else {
-                char scoped_js[256];
+                char scoped_js[384];
                 snprintf(scoped_js, sizeof(scoped_js), "%s/main.js", route);
-                arwe_server_add_route(s, strdup(scoped_js), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_js), views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 snprintf(scoped_js, sizeof(scoped_js), "%s/%s.js", route, unit->name);
-                arwe_server_add_route(s, strdup(scoped_js), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_js), views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 snprintf(scoped_js, sizeof(scoped_js), "%s/bundle.js", route);
-                arwe_server_add_route(s, strdup(scoped_js), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_js), views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
             }
         } else if (strcmp(views[i].name, "main.css") == 0 || strcmp(views[i].name, "style.css") == 0) {
             if (strcmp(route, "/") == 0) {
                 char unit_css[128];
                 snprintf(unit_css, sizeof(unit_css), "/%s.css", unit->name);
-                arwe_server_add_route(s, strdup(unit_css), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, unit_css), views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 arwe_server_add_route(s, "/main.css", views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 arwe_server_add_route(s, "/style.css", views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
             } else {
-                char scoped_css[256];
+                char scoped_css[384];
                 snprintf(scoped_css, sizeof(scoped_css), "%s/main.css", route);
-                arwe_server_add_route(s, strdup(scoped_css), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_css), views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 snprintf(scoped_css, sizeof(scoped_css), "%s/%s.css", route, unit->name);
-                arwe_server_add_route(s, strdup(scoped_css), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_css), views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
                 snprintf(scoped_css, sizeof(scoped_css), "%s/style.css", route);
-                arwe_server_add_route(s, strdup(scoped_css), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_css), views[i].data, views[i].size,
                                       "text/css; charset=utf-8", ARWE_CACHE_IMMUTABLE);
             }
         } else if (strcmp(views[i].name, "arwe-engine.js") == 0) {
@@ -271,15 +381,16 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                                       "application/javascript; charset=utf-8",
                                       ARWE_CACHE_IMMUTABLE);
             } else {
-                char scoped_bridge[256];
+                char scoped_bridge[384];
                 snprintf(scoped_bridge, sizeof(scoped_bridge), "%s/arwe-engine.js", route);
-                arwe_server_add_route(s, strdup(scoped_bridge), views[i].data, views[i].size,
+                arwe_server_add_route(s, server_own_path(s, scoped_bridge), views[i].data, views[i].size,
                                       "application/javascript; charset=utf-8", ARWE_CACHE_IMMUTABLE);
             }
         } else if (strcmp(views[i].name, "config.arwe") != 0) {
             /* Demais arquivos estáticos empacotados (ex: robots.txt, sitemap.xml, favicon.ico) */
             char static_route[128];
-            snprintf(static_route, sizeof(static_route), "/%s", views[i].name);
+            snprintf(static_route, sizeof(static_route), "/%.*s",
+                     (int)(sizeof(static_route) - 2), views[i].name);
             const char *content_type = "application/octet-stream";
             size_t nlen = strlen(views[i].name);
             if (nlen > 4 && strcmp(views[i].name + nlen - 4, ".txt") == 0) {
@@ -295,16 +406,16 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
             } else if (nlen > 9 && strcmp(views[i].name + nlen - 9, ".manifest") == 0) {
                 content_type = "application/manifest+json; charset=utf-8";
             }
-            arwe_server_add_route(s, strdup(static_route), views[i].data,
+            arwe_server_add_route(s, server_own_path(s, static_route), views[i].data,
                                   views[i].size, content_type,
                                   ARWE_CACHE_NO_CACHE);
         }
     }
 
     /* .arweb cru (F3): o browser busca via ARWE.load + verifica CRC */
-    char arweb_route[ARWE_UNIT_MAX_NAME + 8];
+    char arweb_route[ARWE_UNIT_MAX_NAME + 16];
     snprintf(arweb_route, sizeof(arweb_route), "/%s.arweb", unit->name);
-    arwe_server_add_route(s, strdup(arweb_route), arweb, arweb_len,
+    arwe_server_add_route(s, server_own_path(s, arweb_route), arweb, arweb_len,
                           "application/octet-stream", ARWE_CACHE_NO_CACHE);
 
     /* Registra app.html por ultimo para que cache_busting conheca todos os assets montados */
@@ -329,7 +440,7 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                                   "text/html; charset=utf-8",
                                   ARWE_CACHE_NO_CACHE);
         } else {
-            arwe_server_add_route(s, strdup(route), final_html, final_len,
+            arwe_server_add_route(s, server_own_path(s, route), final_html, final_len,
                                   "text/html; charset=utf-8",
                                   ARWE_CACHE_NO_CACHE);
             if (strcmp(route, "/") == 0) {
@@ -357,11 +468,11 @@ int arwe_server_has_notfound_route(const arwe_server_t *s) {
 
 static arwe_route_t *find_route(arwe_server_t *s, const char *path,
                                 size_t path_len) {
-    for (int i = 0; i < s->route_count; i++) {
-        const char *rp = s->routes[i].path;
-        size_t rpl = strlen(rp);
-        if (rpl == path_len && memcmp(rp, path, path_len) == 0) {
-            return &s->routes[i];
+    uint32_t bucket = fnv1a_hash(path, path_len) & 255u;
+    for (int idx = s->route_buckets[bucket]; idx >= 0; idx = s->route_next[idx]) {
+        const char *rp = s->routes[idx].path;
+        if (rp && strlen(rp) == path_len && memcmp(rp, path, path_len) == 0) {
+            return &s->routes[idx];
         }
     }
     return NULL;
@@ -408,28 +519,42 @@ static size_t build_head(char *out, size_t cap, int status,
     return (size_t)n;
 }
 
-static int send_all(int fd, const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    size_t sent = 0;
-    while (sent < len) {
-        int n = ar_socket_send(fd, p + sent, len - sent);
+static int send_head_and_body(int fd, const void *head, size_t hlen,
+                              const void *body, size_t blen) {
+    ar_iovec_t iov[2];
+    int iovcnt = 0;
+    if (head && hlen > 0) {
+        iov[iovcnt].iov_base = head;
+        iov[iovcnt].iov_len = hlen;
+        iovcnt++;
+    }
+    if (body && blen > 0) {
+        iov[iovcnt].iov_base = body;
+        iov[iovcnt].iov_len = blen;
+        iovcnt++;
+    }
+    int idx = 0;
+    while (idx < iovcnt) {
+        ssize_t n = ar_socket_writev(fd, &iov[idx], iovcnt - idx);
         if (n > 0) {
-            sent += (size_t)n;
+            size_t rem = (size_t)n;
+            while (idx < iovcnt && rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                idx++;
+            }
+            if (idx < iovcnt && rem > 0) {
+                iov[idx].iov_base = (const uint8_t *)iov[idx].iov_base + rem;
+                iov[idx].iov_len -= rem;
+            }
             continue;
         }
-        if (n < 0 && (-n == EAGAIN || -n == EWOULDBLOCK || -n == EINTR)) {
-            ar_sleep_ms(1);
+        if (n < 0 && -n == EINTR) {
             continue;
         }
+        /* EAGAIN com SO_SNDTIMEO significa peer que não drena: falha
+         * fechada em vez de girar para sempre (slow-read DoS). */
         return -1;
     }
-    return 0;
-}
-
-static int etag_of(const uint8_t *data, size_t len, char *out, size_t cap) {
-    uint32_t crc = arwe_crc32(data, len);
-    int n = snprintf(out, cap, "\"%08x\"", crc);
-    if (n < 0 || (size_t)n >= cap) return -1;
     return 0;
 }
 
@@ -438,11 +563,13 @@ static int etag_of(const uint8_t *data, size_t len, char *out, size_t cap) {
 /* ------------------------------------------------------------------ */
 
 static void handle_client_conn(arwe_server_t *s, int fd) {
-    ar_socket_set_recv_timeout(fd, ARWE_SERVER_HEADER_TIMEOUT_MS);
+    /* Limita recv e send (anti slowloris/slow-read); send falha fechado em
+     * EAGAIN dentro de send_head_and_body(). */
+    ar_socket_set_timeouts(fd, ARWE_SERVER_HEADER_TIMEOUT_MS / 1000);
     char buf[ARWE_HTTP_MAX_REQUEST];
     size_t total = 0;
 
-    while (s->running) {
+    while (atomic_load(&s->running)) {
         int header_complete = 0;
         arwe_http_req_t req;
 
@@ -478,18 +605,20 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             char hbuf[4096];
             size_t hlen = build_head(hbuf, sizeof(hbuf), 400, "Bad Request",
                                      "text/plain", 11, ARWE_CACHE_NO_STORE, 0, NULL);
-            send_all(fd, hbuf, hlen);
-            send_all(fd, "bad request", 11);
+            send_head_and_body(fd, hbuf, hlen, "bad request", 11);
             ar_socket_close(fd);
             return;
         }
 
-        /* Check Keep-Alive: close by default on micro-services unless explicitly keep-alive */
-        int keep_alive = 0;
+        /* HTTP/1.1 Keep-Alive default: keep_alive = 1 salvo Connection: close */
+        int keep_alive = 1;
         size_t cn_len = 0;
         const char *cn = arwe_http_header(&req, ARWE_HTTP_H_CONNECTION, &cn_len);
-        if (cn && cn_len == 10 && memcmp(cn, "keep-alive", 10) == 0) {
-            keep_alive = 1;
+        if (cn && cn_len == 5 &&
+            (cn[0] == 'c' || cn[0] == 'C') && (cn[1] == 'l' || cn[1] == 'L') &&
+            (cn[2] == 'o' || cn[2] == 'O') && (cn[3] == 's' || cn[3] == 'S') &&
+            (cn[4] == 'e' || cn[4] == 'E')) {
+            keep_alive = 0;
         }
 
         /* Method check */
@@ -498,8 +627,7 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             char hbuf[4096];
             size_t hlen = build_head(hbuf, sizeof(hbuf), 405, "Method Not Allowed",
                                      "text/plain", 18, ARWE_CACHE_NO_STORE, keep_alive, NULL);
-            send_all(fd, hbuf, hlen);
-            send_all(fd, "method not allowed", 18);
+            send_head_and_body(fd, hbuf, hlen, is_head ? NULL : "method not allowed", is_head ? 0 : 18);
             if (!keep_alive) { ar_socket_close(fd); return; }
             total = 0;
             continue;
@@ -513,41 +641,23 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
         /* Match Route */
         arwe_route_t *r = find_route(s, clean_path, clean_len);
         if (!r) {
-            /* SPA Fallback: If route has no file extension (e.g. /restrict-area), serve root index.html */
-            if (!memchr(clean_path, '.', clean_len)) {
-                r = find_route(s, "/", 1);
-                if (!r) r = find_route(s, "", 0);
-                if (!r) r = find_route(s, "/index.html", 11);
-                if (!r) {
-                    for (int i = 0; i < s->route_count; i++) {
-                        if (s->routes[i].content_type && strstr(s->routes[i].content_type, "text/html") != NULL) {
-                            r = &s->routes[i];
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if (!r) {
             if (s->has_notfound_route && s->notfound_route.data) {
                 char hbuf[4096];
                 size_t hlen = build_head(hbuf, sizeof(hbuf), 404, "Not Found",
                                          s->notfound_route.content_type,
                                          s->notfound_route.size,
                                          s->notfound_route.cache, keep_alive, NULL);
-                if (send_all(fd, hbuf, hlen) < 0) { ar_socket_close(fd); return; }
-                if (!is_head && s->notfound_route.size > 0) {
-                    if (send_all(fd, s->notfound_route.data, s->notfound_route.size) < 0) {
-                        ar_socket_close(fd);
-                        return;
-                    }
+                if (send_head_and_body(fd, hbuf, hlen,
+                                       is_head ? NULL : s->notfound_route.data,
+                                       is_head ? 0 : s->notfound_route.size) < 0) {
+                    ar_socket_close(fd);
+                    return;
                 }
             } else {
                 char hbuf[4096];
                 size_t hlen = build_head(hbuf, sizeof(hbuf), 404, "Not Found",
                                          "text/plain", 9, ARWE_CACHE_NO_STORE, keep_alive, NULL);
-                send_all(fd, hbuf, hlen);
-                send_all(fd, "not found", 9);
+                send_head_and_body(fd, hbuf, hlen, is_head ? NULL : "not found", is_head ? 0 : 9);
             }
             if (!keep_alive) { ar_socket_close(fd); return; }
             total = 0;
@@ -558,8 +668,7 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
         arwe_cache_t eff_cache = r->cache;
         if (s->cache_busting && r->cache == ARWE_CACHE_IMMUTABLE) {
             char expected_v[16];
-            uint32_t crc = arwe_crc32(r->data, r->size);
-            int ev_len = snprintf(expected_v, sizeof(expected_v), "v=%08x", crc);
+            int ev_len = snprintf(expected_v, sizeof(expected_v), "v=%08x", r->crc32);
             int matched_v = 0;
             if (query && ev_len > 0 && query_len >= (size_t)ev_len) {
                 for (size_t qi = 0; qi + (size_t)ev_len <= query_len; qi++) {
@@ -576,17 +685,17 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             }
         }
 
-        /* ETag match for 304 */
-        char etag[16];
-        int has_etag = (eff_cache == ARWE_CACHE_NO_CACHE && etag_of(r->data, r->size, etag, sizeof(etag)) == 0);
+        /* ETag match for 304 (pré-computado em r->etag, zero recálculo) */
+        int has_etag = (eff_cache == ARWE_CACHE_NO_CACHE && r->etag[0] != '\0');
         int not_modified = 0;
 
         if (has_etag) {
+            size_t etag_len = strlen(r->etag);
             for (int k = 0; k < req.header_count; k++) {
                 if (req.headers[k].name_len == 13 &&
                     memcmp(req.headers[k].name, "If-None-Match", 13) == 0) {
-                    if (req.headers[k].value_len == strlen(etag) &&
-                        memcmp(req.headers[k].value, etag, strlen(etag)) == 0) {
+                    if (req.headers[k].value_len == etag_len &&
+                        memcmp(req.headers[k].value, r->etag, etag_len) == 0) {
                         not_modified = 1;
                         break;
                     }
@@ -598,15 +707,17 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
         if (not_modified) {
             size_t hlen = build_head(hbuf, sizeof(hbuf), 304, "Not Modified",
                                      "text/plain", 0, ARWE_CACHE_NO_CACHE,
-                                     keep_alive, etag);
-            if (send_all(fd, hbuf, hlen) < 0) { ar_socket_close(fd); return; }
+                                     keep_alive, r->etag);
+            if (send_head_and_body(fd, hbuf, hlen, NULL, 0) < 0) { ar_socket_close(fd); return; }
         } else {
             size_t hlen = build_head(hbuf, sizeof(hbuf), 200, "OK",
                                      r->content_type, r->size,
-                                     eff_cache, keep_alive, has_etag ? etag : NULL);
-            if (send_all(fd, hbuf, hlen) < 0) { ar_socket_close(fd); return; }
-            if (!is_head && r->size > 0) {
-                if (send_all(fd, r->data, r->size) < 0) { ar_socket_close(fd); return; }
+                                     eff_cache, keep_alive, has_etag ? r->etag : NULL);
+            if (send_head_and_body(fd, hbuf, hlen,
+                                   is_head ? NULL : r->data,
+                                   is_head ? 0 : r->size) < 0) {
+                ar_socket_close(fd);
+                return;
             }
         }
 
@@ -626,14 +737,14 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
 static void *worker_thread_main(void *arg) {
     arwe_server_t *s = (arwe_server_t *)arg;
 
-    while (s->running) {
+    while (atomic_load(&s->running)) {
         ar_mutex_lock(s->queue_mutex);
 
-        while (s->running && s->queue_count == 0) {
+        while (atomic_load(&s->running) && s->queue_count == 0) {
             ar_cond_wait(s->queue_cond, s->queue_mutex);
         }
 
-        if (!s->running) {
+        if (!atomic_load(&s->running)) {
             ar_mutex_unlock(s->queue_mutex);
             break;
         }
@@ -655,10 +766,49 @@ static void *worker_thread_main(void *arg) {
 
 void arwe_server_stop(arwe_server_t *s) {
     if (!s) return;
-    s->running = 0;
-    ar_mutex_lock(s->queue_mutex);
-    ar_cond_signal(s->queue_cond);
-    ar_mutex_unlock(s->queue_mutex);
+
+    /* Marca a parada antes de qualquer transição de estado para que
+     * arwe_server_run() não religue o servidor caso ainda não tenha
+     * entrado no loop de accept. */
+    atomic_store(&s->stop_requested, 1);
+
+    if (s->queue_mutex && s->queue_cond) {
+        ar_mutex_lock(s->queue_mutex);
+        atomic_store(&s->running, 0);
+        /* ar_cond_signal acorda apenas um waiter; sinaliza todos os workers */
+        for (int i = 0; i < ARWE_SERVER_WORKERS; i++) {
+            ar_cond_signal(s->queue_cond);
+        }
+        ar_mutex_unlock(s->queue_mutex);
+    } else {
+        atomic_store(&s->running, 0);
+    }
+
+    /* O loop de accept roda com socket não-bloqueante: sai em <= 1 ms. */
+    for (int i = 0; i < 5000 && atomic_load(&s->accepting); i++) {
+        ar_sleep_ms(1);
+    }
+
+    /* Threads não são mais detached: o join garante que nenhum worker
+     * continue tocando no estado antes de arwe_server_free() liberar. */
+    for (int i = 0; i < ARWE_SERVER_WORKERS; i++) {
+        if (s->workers[i]) {
+            ar_thread_join(s->workers[i]);
+            s->workers[i] = NULL;
+        }
+    }
+
+    /* Drena conexões aceitas mas ainda não despachadas. */
+    if (s->queue_mutex) {
+        ar_mutex_lock(s->queue_mutex);
+        while (s->queue_count > 0) {
+            int qfd = s->queue[s->queue_head].fd;
+            s->queue_head = (s->queue_head + 1) % ARWE_SERVER_QUEUE_SIZE;
+            s->queue_count--;
+            ar_socket_close(qfd);
+        }
+        ar_mutex_unlock(s->queue_mutex);
+    }
 }
 
 int arwe_server_run(arwe_server_t *s, const char *bind, uint16_t port) {
@@ -683,23 +833,43 @@ int arwe_server_run(arwe_server_t *s, const char *bind, uint16_t port) {
         ar_socket_close(fd);
         return -1;
     }
+    /* accept() não-bloqueante é o que permite arwe_server_stop() acordar
+     * o loop de accept sem select()/FD_SET (proibidos) e sem fechar o fd
+     * a partir de outra thread. */
+    if (ar_socket_set_nonblock(fd) < 0) {
+        fprintf(stderr, "[arwe] ar_socket_set_nonblock failed on port %u\n", port);
+        ar_socket_close(fd);
+        return -1;
+    }
+
+    ar_mutex_lock(s->queue_mutex);
     s->listening_fd = fd;
-    s->running = 1;
+    atomic_store(&s->accepting, 1);
+    int abort_start = atomic_load(&s->stop_requested);
+    if (!abort_start) {
+        atomic_store(&s->running, 1);
+    }
+    ar_mutex_unlock(s->queue_mutex);
+
+    if (abort_start) {
+        atomic_store(&s->accepting, 0);
+        s->listening_fd = -1;
+        ar_socket_close(fd);
+        return 0;
+    }
 
     /* Inicia a Thread Pool de Alta Concorrência (Multi-Worker Pool) */
     for (int i = 0; i < ARWE_SERVER_WORKERS; i++) {
         s->workers[i] = ar_thread_create(worker_thread_main, s);
-        if (s->workers[i]) {
-            ar_thread_detach(s->workers[i]);
-        }
     }
 
     printf("[arwe] multi-threaded server listening on %s:%u (%d routes, %d worker threads)\n",
            bind, port, s->route_count, ARWE_SERVER_WORKERS);
 
-    while (s->running) {
+    while (atomic_load(&s->running)) {
         int cfd = ar_socket_accept(fd);
         if (cfd < 0) {
+            if (!atomic_load(&s->running)) break;
             ar_sleep_ms(1);
             continue;
         }
@@ -724,17 +894,106 @@ int arwe_server_run(arwe_server_t *s, const char *bind, uint16_t port) {
     }
 
     /* Shutdown */
-    if (s->listening_fd >= 0) {
-        ar_socket_close(s->listening_fd);
-        s->listening_fd = -1;
+    int lfd = s->listening_fd;
+    s->listening_fd = -1;
+    if (lfd >= 0) {
+        ar_socket_close(lfd);
     }
+    atomic_store(&s->accepting, 0);
     return 0;
 }
 
 void arwe_server_free(arwe_server_t *s) {
     if (!s) return;
     arwe_server_stop(s);
+    for (int i = 0; i < s->owned_path_count; i++) {
+        free(s->owned_paths[i]);
+    }
+    free(s->owned_paths);
+    for (int i = 0; i < s->owned_html_count; i++) {
+        free(s->owned_htmls[i]);
+    }
     if (s->queue_mutex) ar_mutex_destroy(s->queue_mutex);
     if (s->queue_cond) ar_cond_destroy(s->queue_cond);
     free(s);
+}
+
+int arwe_server_register_memfd(const arwe_server_t *s, const arwe_unit_t *unit,
+                               const char *control_sock_path) {
+    if (!s || !unit || s->route_count <= 0) return -1;
+    const char *sock = (control_sock_path && control_sock_path[0])
+                           ? control_sock_path
+                           : "/run/alrios/arws-control.sock";
+
+    uint32_t count = (uint32_t)s->route_count;
+    if (count > AR_IPC_MEMFD_MAX_SLICES) count = AR_IPC_MEMFD_MAX_SLICES;
+
+    uint64_t total_size = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (s->routes[i].size > UINT64_MAX - total_size) return -1;
+        total_size += (uint64_t)s->routes[i].size;
+    }
+    if (total_size == 0) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)total_size);
+    if (!buf) return -1;
+
+    ar_ipc_memfd_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    manifest.struct_version = AR_IPC_MEMFD_ABI_VERSION;
+    manifest.struct_size = (uint32_t)sizeof(manifest);
+    snprintf(manifest.app_name, sizeof(manifest.app_name), "%s", unit->name);
+    snprintf(manifest.route_host, sizeof(manifest.route_host), "%.*s",
+             (int)(sizeof(manifest.route_host) - 1), unit->route);
+    snprintf(manifest.route_mode, sizeof(manifest.route_mode), "prefix");
+    manifest.rate_limit[0] = '\0';
+    manifest.total_memfd_size = total_size;
+    manifest.slice_count = count;
+    manifest.flags = AR_MEMFD_SEAL_ALL_IMMUTABLE;
+
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const arwe_route_t *r = &s->routes[i];
+        ar_ipc_memfd_slice_t *sl = &manifest.slices[i];
+        snprintf(sl->route_path, sizeof(sl->route_path), "%s", r->path ? r->path : "/");
+        snprintf(sl->content_type, sizeof(sl->content_type), "%s",
+                 r->content_type ? r->content_type : "application/octet-stream");
+        sl->offset = off;
+        sl->size = (uint64_t)r->size;
+        sl->crc32 = r->crc32;
+        sl->cache_policy = (r->cache == ARWE_CACHE_IMMUTABLE) ? AR_MEMFD_CACHE_IMMUTABLE
+                         : (r->cache == ARWE_CACHE_NO_CACHE)  ? AR_MEMFD_CACHE_NO_CACHE
+                                                              : AR_MEMFD_CACHE_NO_STORE;
+        sl->is_notfound_fallback = 0;
+        memcpy(buf + off, r->data, r->size);
+        off += (uint64_t)r->size;
+    }
+
+    int memfd = ar_memfd_create_sealed(unit->name[0] ? unit->name : "arwe", buf, (size_t)total_size);
+    free(buf);
+    if (memfd < 0) return -1;
+
+    int ipc_fd = ar_ipc_unix_client_connect(sock);
+    if (ipc_fd < 0) {
+        ar_socket_close(memfd);
+        return -1;
+    }
+
+    uint8_t hdr[8];
+    uint32_t magic = 0x41524950u; /* 'ARIP' */
+    uint32_t cmd = IPC_REGISTER_MEMFD;
+    memcpy(hdr, &magic, 4);
+    memcpy(hdr + 4, &cmd, 4);
+    ar_iovec_t iov[2] = {
+        { hdr, sizeof(hdr) },
+        { &manifest, sizeof(manifest) }
+    };
+    __attribute__((weak)) extern int alrios_send_live_fd(int sock_fd, int target_fd);
+    ssize_t wr = ar_socket_writev(ipc_fd, iov, 2);
+    int rc = (wr == (ssize_t)(sizeof(hdr) + sizeof(manifest)) && alrios_send_live_fd)
+                 ? alrios_send_live_fd(ipc_fd, memfd)
+                 : -1;
+    ar_socket_close(ipc_fd);
+    ar_socket_close(memfd);
+    return (rc == 0) ? 0 : -1;
 }

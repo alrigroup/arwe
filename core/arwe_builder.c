@@ -6,6 +6,10 @@
  * and at: https://github.com/alrigroup/licenses/tree/main
  */
 
+/* strtok_r/strdup são POSIX; declarados explicitamente para manter
+ * -std=c11 estrito em vez de depender de -std=gnu11. */
+#define _POSIX_C_SOURCE 200809L
+
 #include "arwe_builder.h"
 
 #include <stdio.h>

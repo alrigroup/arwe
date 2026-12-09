@@ -42,6 +42,8 @@ typedef struct {
     size_t        size;
     const char   *content_type;
     arwe_cache_t  cache;
+    uint32_t      crc32;      /* pré-computado no load (zero recálculo por request) */
+    char          etag[16];   /* pré-formatado "\"%08x\"" */
 } arwe_route_t;
 
 typedef struct arwe_server arwe_server_t;
@@ -82,5 +84,10 @@ void arwe_server_free(arwe_server_t *s);
 int arwe_server_route_count(const arwe_server_t *s);
 const arwe_route_t *arwe_server_route(const arwe_server_t *s, int idx);
 int arwe_server_has_notfound_route(const arwe_server_t *s);
+
+/* Empacota rotas estáticas em memfd imutável selado e registra no ARWS via IPC_REGISTER_MEMFD.
+ * Retorna 0 em sucesso, -1 se ARWS indisponível ou erro. */
+int arwe_server_register_memfd(const arwe_server_t *s, const arwe_unit_t *unit,
+                               const char *control_sock_path);
 
 #endif /* ARWE_SERVER_H */

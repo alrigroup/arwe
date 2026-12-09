@@ -2,7 +2,7 @@
 
 *ALRI Web Engine — Zero-Disk Container Runtime & WASM Engine*
 
-*Version: 0.2.02 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP*
+*Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP*
 
 ---
 
@@ -20,6 +20,7 @@
   - [5.5 Embedded HTTP Server (arwe_server & arwe_http)](#55-embedded-http-server-arwe_server--arwe_http)
   - [5.6 Gateway Auto-Registration (arwe_gateway)](#56-gateway-auto-registration-arwe_gateway)
   - [5.7 Declarative Config Parser (arwe_config)](#57-declarative-config-parser-arwe_config)
+  - [5.8 Full-Stack API Server & memfd Handoff (arwe_api)](#58-full-stack-api-server--memfd-handoff-arwe_api)
 - [6. WebAssembly (WASM) Integration](#6-webassembly-wasm-integration)
 - [7. Obfuscation & Intellectual Property Protection](#7-obfuscation--intellectual-property-protection)
 - [8. CLI Reference (arwe_build)](#8-cli-reference-arwe_build)
@@ -276,6 +277,41 @@ Ensures zero-touch configuration: booting an ARWE app immediately makes it live 
 
 ---
 
+### 5.8 Full-Stack API Server & memfd Handoff (arwe_api)
+
+**Files**: `core/arwe_api.h`, `core/arwe_api.c`, `core/arwe_server.c`
+
+**Purpose**: SPEC-06 public SDK for declarative routes and middlewares, an authenticated AF_UNIX event loop (`ArPoll`), and the sealed-memfd handoff used by ARWS for zero-copy static serving.
+
+#### SDK
+
+```c
+arwe_api_options_t opts = {
+    .struct_version = ARWE_SERVER_API_ABI_VERSION,
+    .struct_size = sizeof(opts),
+    .biz_workers = 4,
+    .max_body_bytes = ARWE_API_MAX_BODY_DEFAULT,
+    .header_timeout_ms = 5000,
+    .unix_sock_path = "/run/alrios/arws/myapp.sock", /* NULL = default */
+};
+arwe_api_configure(app, &opts);
+arwe_api_use(app, "/api", middleware, NULL);
+arwe_api_get(app, "/api/users/:id", handler, NULL);
+```
+
+- `arwe_api_start(app)` runs the AF_UNIX event loop (blocking); `arwe_api_stop(app)` stops it.
+- Peer identity is verified with `SO_PEERCRED` + ACL (`ar_ipc_unix_accept_authenticated`); the default socket lives under `/run/alrios/arws/<sanitized-app>.sock`.
+- Request bodies are capped by `max_body_bytes` (default 1 MiB); CRLF injection is rejected in headers.
+- The server never falls back to an SPA for unknown paths: missing routes return 404.
+
+#### memfd handoff (`arwe_server_register_memfd`)
+
+Static routes are concatenated into one buffer and sealed with `ar_memfd_create_sealed()` (`AR_MEMFD_SEAL_ALL_IMMUTABLE`). An `ar_ipc_memfd_manifest_t` describes every slice (`route_path`, `content_type`, `offset`, `size`, `crc32`, `cache_policy`). The manifest + live fd are sent to ARWS over the authenticated control socket (`IPC_REGISTER_MEMFD`); ARWS verifies the seal and installs one route per method (`GET`, `HEAD`). The memfd is reference-counted (`ArwsMemfdRef`) and closed only when the last route/dispatch reference is released.
+
+Cache policies: `AR_MEMFD_CACHE_NO_STORE`, `AR_MEMFD_CACHE_NO_CACHE` (precomputed ETag + 304), `AR_MEMFD_CACHE_IMMUTABLE` (`public, max-age=31536000, immutable`).
+
+---
+
 ## 6. WebAssembly (WASM) Integration
 
 ARWE applications can embed WASM micro-engines directly into the container section table. The included runtime bridge `runtime/arwe-engine.js` exposes two-way communication:
@@ -346,7 +382,7 @@ gcc -O2 \
 ```json
 {
   "name": "arwe",
-  "version": "0.2.02",
+  "version": "0.2.3",
   "runtime": "native",
   "entry": "arwe_build",
   "files": ["arwe_build", "arwe.h"],
@@ -357,6 +393,6 @@ gcc -O2 \
 
 ---
 
-*Document generated from source code analysis of ARWE v0.2.02.*
+*Document generated from source code analysis of ARWE v0.2.3.*
 *Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved.*
 *License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)*

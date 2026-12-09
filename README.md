@@ -21,6 +21,9 @@
 - 🔨 **Compiler** — Compiles `.arhtml` + JS into optimized web bundles
 - 📦 **Packager** — Creates `.arapp` packages for deployment via ALRIOS
 - 🌐 **Gateway** — Built-in HTTP gateway for serving compiled web apps
+- 🚀 **Native HTTP Server** — In-memory static routes with precomputed CRC32/ETag, keep-alive and anti-slowloris timeouts
+- 🔌 **Full-Stack API (SPEC-06)** — Declarative routes/middlewares (`arwe_api_get/post/put/delete`) over an authenticated AF_UNIX event loop
+- 🧊 **Sealed memfd Handoff** — Packages static routes into an immutable memfd and registers them with ARWS (`IPC_REGISTER_MEMFD`) for zero-copy `sendfile`
 - 🔒 **Obfuscator** — Optional code obfuscation for production builds
 - 🧩 **Bridge API** — JavaScript bridge (`arwe-engine.js`) for native OS integration
 - 📝 **TypeScript Support** — Ships with TypeScript definitions (`arwe.d.ts`)
