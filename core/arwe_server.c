@@ -401,6 +401,10 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                 content_type = "image/x-icon";
             } else if (nlen > 4 && strcmp(views[i].name + nlen - 4, ".svg") == 0) {
                 content_type = "image/svg+xml";
+            } else if (nlen > 4 && strcmp(views[i].name + nlen - 4, ".png") == 0) {
+                content_type = "image/png";
+            } else if (nlen > 6 && strcmp(views[i].name + nlen - 6, ".woff2") == 0) {
+                content_type = "font/woff2";
             } else if (nlen > 5 && strcmp(views[i].name + nlen - 5, ".json") == 0) {
                 content_type = "application/json; charset=utf-8";
             } else if (nlen > 9 && strcmp(views[i].name + nlen - 9, ".manifest") == 0) {
