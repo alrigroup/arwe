@@ -8,7 +8,7 @@
     "version": "0.0.0",
     "license": "ARGLP",
     "status": "stable",
-    "updated_at": "2026-12-10T14:35:14.000Z",
+    "updated_at": "2026-12-10T22:44:47.000Z",
     "tags": [],
     "lead": "alexsanderalri"
   },
@@ -647,8 +647,8 @@
     }
   ],
   "source": {
-    "docs_ref": "6a0e8bece1f7317c23721c36dc83e552ad39fce8",
-    "docs_updated_at": "2026-12-10T14:35:14.000Z",
+    "docs_ref": "cc2cf1b8515d10c8404f88d1e83c9c0bc55e3e51",
+    "docs_updated_at": "2026-12-10T22:44:47.000Z",
     "ownership": {
       "path": "alri-responsibility.arord",
       "sha256": "1d96a98b94dce64d0c0543999323216e185fb3cbc50a9fad689458f5ac955046"
