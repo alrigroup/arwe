@@ -16,6 +16,8 @@
 
 ---
 
+> **Company:** ALRI Group | **Division:** ALRI Development | **Team:** Core Infrastructure | **Lead:** @alexsanderalri | **License:** ARGLP
+
 ## Overview
 
 **ARWE** (ALRI Web Engine) is a compiler, bundler, and runtime that enables building web applications as native ALRIOS apps. It compiles `.arhtml` templates and JavaScript into optimized, deployable web packages.

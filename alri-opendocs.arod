@@ -1,0 +1,657 @@
+{
+  "schema_version": "1.1.0",
+  "metadata": {
+    "repository": "arwe",
+    "title": "ARWE",
+    "division": "ALRI Development",
+    "team": "Core Infrastructure",
+    "version": "0.0.0",
+    "license": "ARGLP",
+    "status": "stable",
+    "updated_at": "2026-12-10T14:35:14.000Z",
+    "tags": [],
+    "lead": "alexsanderalri"
+  },
+  "executive_summary": "Technical documentation for ARWE.",
+  "chapters": [
+    {
+      "id": "arwe-technical-reference-manual",
+      "order": 1,
+      "title": "ARWE — Technical Reference Manual",
+      "sections": [
+        {
+          "id": "overview",
+          "order": 1,
+          "title": "Overview",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "ALRI Web Engine — Zero-Disk Container Runtime & WASM Engine"
+            },
+            {
+              "type": "paragraph",
+              "text": "Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "table-of-contents",
+          "order": 2,
+          "title": "Table of Contents",
+          "blocks": [
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "1. Overview & Architectural Philosophy",
+                "2. Architecture & Compilation Pipeline",
+                "3. The .arweb Binary Container Format",
+                "4. Configuration Reference (config.arwe)",
+                "5. Module Reference",
+                "– 5.1 Core Application (arwe_core)",
+                "– 5.2 Builder Engine (arwe_builder)",
+                "– 5.3 Container Packer & CRC32 (arwe_pack)",
+                "– 5.4 Base64 VM Obfuscator (arwe_obfuscator)",
+                "– 5.5 Embedded HTTP Server (arwe_server & arwe_http)",
+                "– 5.6 Gateway Auto-Registration (arwe_gateway)",
+                "– 5.7 Declarative Config Parser (arwe_config)",
+                "– 5.8 Full-Stack API Server & memfd Handoff (arwe_api)",
+                "6. WebAssembly (WASM) Integration",
+                "7. Obfuscation & Intellectual Property Protection",
+                "8. CLI Reference (arwe_build)",
+                "9. Build & Packaging"
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "1-overview-architectural-philosophy",
+          "order": 3,
+          "title": "1. Overview & Architectural Philosophy",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "ARWE (ALRI Web Engine) is the proprietary web application packaging and execution framework for the ALRIOS platform. It eliminates traditional web server bottlenecks (runtime file lookups, dynamic bundling, unencrypted client assets) by compiling web interfaces and WASM logic into sealed, tamper-proof, in-memory binary containers (.arweb)."
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Core Value Propositions"
+            },
+            {
+              "type": "list",
+              "ordered": true,
+              "items": [
+                "Zero Runtime Disk Lookups: Web applications are bundled into linear binary containers mounted directly into RAM. All HTTP requests are served from memory pointers without open(), read(), or stat() system call overhead.",
+                "Deterministic Data Integrity: Every section inside an .arweb container is individually checked against a hardware CRC32 checksum before mounting.",
+                "Intellectual Property Shield: Native self-executing Base64 VM obfuscation wraps frontend logic and injects sovereign ALRI Group copyright assertions.",
+                "WASM Micro-Engines: Linear memory execution of C, C++, and Rust algorithms alongside JavaScript.",
+                "Autonomic Mesh Discovery: When booted, ARWE services dynamically announce and register their virtual hosts and routing tables with the ARWS reverse proxy gateway via port 9500."
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "2-architecture-compilation-pipeline",
+          "order": 4,
+          "title": "2. Architecture & Compilation Pipeline",
+          "blocks": [
+            {
+              "type": "code",
+              "language": "",
+              "code": " ┌─────────────────────────────────────────────────────────────────────────────┐\n │                         ARWE Two-Phase Lifecycle                            │\n │                                                                             │\n │  PHASE 1: BUILD & PACK (Compile Time)                                       │\n │  Source Assets (web/main.arhtml, main.js, main.css, calc.c)                 │\n │       │                                                                     │\n │       ▼                                                                     │\n │  arwe_builder (Compiles WASM, bundles JS/CSS, applies Base64 VM)            │\n │       │                                                                     │\n │       ▼                                                                     │\n │  arwe_pack (Builds .arweb binary, adds ALRIGROUP@ARWEB magic + CRC32)       │\n │       │                                                                     │\n │       ▼                                                                     │\n │  Output: build/<unit_name>.arweb                                            │\n │                                                                             │\n │ ─────────────────────────────────────────────────────────────────────────── │\n │                                                                             │\n │  PHASE 2: MOUNT & SERVE (Runtime)                                           │\n │  arwe_mount (Loads .arweb into linear RAM, zero-copy section indexing)      │\n │       │                                                                     │\n │       ├─────────────────────────────────┐                                   │\n │       ▼                                 ▼                                   │\n │  arwe_gateway                   arwe_server                                 │\n │  (Registers route on            (HTTP Event Loop on port 3055)              │\n │   ARWS gateway:9500)                    │                                   │\n │                                         ▼                                   │\n │                               Zero-Disk Memory Serve                        │\n └─────────────────────────────────────────────────────────────────────────────┘"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "3-the-arweb-binary-container-format",
+          "order": 5,
+          "title": "3. The .arweb Binary Container Format",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Binary Memory Layout"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": "┌──────────────────────────────────────────────────────────┐\n│ Magic: \"ALRIGROUP@ARWEB\\0\" (16 Bytes)                    │\n├──────────────────────────────────────────────────────────┤\n│ Version: uint32 (1) | Section Count: uint32              │\n├──────────────────────────────────────────────────────────┤\n│ Section Table (48 Bytes per Section):                    │\n│   - Name (32 Bytes NULL-terminated)                      │\n│   - Offset from start of data (uint32)                   │\n│   - Size in bytes (uint32)                               │\n│   - Section CRC32 Checksum (uint32)                      │\n│   - Reserved (4 Bytes padding)                           │\n├──────────────────────────────────────────────────────────┤\n│ Data Payloads (Continuous Memory Buffer):                │\n│   [Section 0: main.arhtml] (Raw Entrypoint HTML)         │\n│   [Section 1: main.js]     (Obfuscated Base64 VM JS)     │\n│   [Section 2: main.css]    (Compiled Minified Styles)    │\n│   [Section 3: calc.wasm]   (WASM Linear Memory Engine)   │\n└──────────────────────────────────────────────────────────┘"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Constraints & Constants"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "#define ARWE_ARWEB_MAGIC         \"ALRIGROUP@ARWEB\"\n#define ARWE_ARWEB_VERSION       1\n#define ARWE_ARWEB_MAX_SECTIONS  64\n#define ARWE_ARWEB_NAME_MAX      31\n#define ARWE_PACK_MAX_PAYLOAD    (256 * 1024 * 1024) /* 256 MiB ceiling */"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "4-configuration-reference-config-arwe",
+          "order": 6,
+          "title": "4. Configuration Reference (config.arwe)",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "The declarative configuration file governing packaging, routing, and compilation."
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Sample Configuration"
+            },
+            {
+              "type": "code",
+              "language": "ini",
+              "code": "[app]\nname=my-app\nport=3055\nbind=127.0.0.1\ncopyright=Copyright (c) 2026 ALRI GROUP. All rights reserved.\n\n[arws]\ngateway=127.0.0.1:9500\nroute.host=myapp.localhost\nroute.path=/*\nroute.mode=production\n\n[unit:main]\nsource=web/\nentry=main.arhtml\ncompile=main.js\ncompile.lang=js\nobfuscate=yes\ncopyright=Proprietary Frontend Core - Unauthorized copying prohibited.\n\n[unit:calc]\nsource=units/c\ncompile=calc.wasm\ncompile.lang=c\nobfuscate=no"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Options Specification"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Section",
+                "Key",
+                "Type",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "[app]",
+                  "name",
+                  "string",
+                  "Application identifier"
+                ],
+                [
+                  "[app]",
+                  "port",
+                  "int",
+                  "Internal runtime TCP listen port"
+                ],
+                [
+                  "[app]",
+                  "bind",
+                  "string",
+                  "Interface bind IP (typically 127.0.0.1)"
+                ],
+                [
+                  "[app]",
+                  "copyright",
+                  "string",
+                  "Global legal disclaimer injected into all outputs"
+                ],
+                [
+                  "[arws]",
+                  "gateway",
+                  "host:port",
+                  "ARWS master gateway IPC control address"
+                ],
+                [
+                  "[arws]",
+                  "route.host",
+                  "string",
+                  "Virtual host domain for reverse proxy matching"
+                ],
+                [
+                  "[arws]",
+                  "route.path",
+                  "string",
+                  "Path pattern for reverse proxy (/*)"
+                ],
+                [
+                  "[arws]",
+                  "route.mode",
+                  "string",
+                  "Operational target (production, test)"
+                ],
+                [
+                  "[unit:<name>]",
+                  "source",
+                  "path",
+                  "Relative path to source asset directory"
+                ],
+                [
+                  "[unit:<name>]",
+                  "entry",
+                  "string",
+                  "Primary entrypoint file (must be main.arhtml)"
+                ],
+                [
+                  "[unit:<name>]",
+                  "compile",
+                  "string",
+                  "Target artifact name (main.js, calc.wasm)"
+                ],
+                [
+                  "[unit:<name>]",
+                  "compile.lang",
+                  "string",
+                  "Compilation toolchain: js, c, cpp, rust"
+                ],
+                [
+                  "[unit:<name>]",
+                  "obfuscate",
+                  "bool",
+                  "yes enables self-executing Base64 VM wrapper"
+                ],
+                [
+                  "[unit:<name>]",
+                  "copyright",
+                  "string",
+                  "Unit-specific proprietary copyright header"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "5-module-reference",
+          "order": 7,
+          "title": "5. Module Reference",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.1 Core Application (arwe_core)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: include/arwe.h, core/arwe_core.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: App context manager. Allocates and frees arwe_app_t, coordinates configuration parsing, builder invocation, and server mounting."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Key Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "arwe_app_t* arwe_app_new(const char *name)",
+                  "Allocate and initialize an ARWE application state"
+                ],
+                [
+                  "void arwe_app_free(arwe_app_t *app)",
+                  "Clean up all unit memory, parsed configs, and buffers"
+                ],
+                [
+                  "int arwe_mount(arwe_app_t *app)",
+                  "Build, pack, load .arweb into RAM, announce routes, and serve"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.2 Builder Engine (arwe_builder)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_builder.h, core/arwe_builder.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Executes Phase 1 compilation across declared units:"
+            },
+            {
+              "type": "list",
+              "ordered": true,
+              "items": [
+                "Validates entrypoint naming rules (enforces main.arhtml, main.js, main.css).",
+                "Invokes language compilers (e.g., emcc or clang for WASM micro-units).",
+                "Invokes arwe_obfuscator for JavaScript when obfuscate=yes.",
+                "Injects ALRI Group and developer copyright headers.",
+                "Invokes arwe_pack to generate .arweb output files."
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.3 Container Packer & CRC32 (arwe_pack)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_pack.h, core/arwe_pack.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Low-level binary serialization and zero-copy indexing of .arweb files."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Structs"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "typedef struct {\n    char name[ARWE_ARWEB_NAME_MAX + 1];\n    const void *data;\n    uint32_t size;\n} arwe_pack_section_t;"
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "Functions"
+            },
+            {
+              "type": "table",
+              "headers": [
+                "Signature",
+                "Description"
+              ],
+              "rows": [
+                [
+                  "int arwe_pack_build(const arwe_pack_section_t *sections, int count, uint8_t *out, size_t out_cap, size_t *out_len)",
+                  "Serializes sections, computes CRC32, writes container header"
+                ],
+                [
+                  "int arwe_pack_validate(const uint8_t *data, size_t len)",
+                  "Verifies magic, section offsets, and re-computes CRC32 checksums"
+                ],
+                [
+                  "int arwe_pack_index(const uint8_t *data, size_t len, arwe_pack_section_t *views, int views_cap)",
+                  "Returns zero-copy slice pointers directly into loaded memory buffer"
+                ],
+                [
+                  "uint32_t arwe_crc32(const void *data, size_t len)",
+                  "High-speed CRC32 implementation"
+                ]
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.4 Base64 VM Obfuscator (arwe_obfuscator)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_obfuscator.h, core/arwe_obfuscator.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Protects intellectual property by transforming source JavaScript into self-executing Base64 bytecode wrappers:"
+            },
+            {
+              "type": "code",
+              "language": "javascript",
+              "code": "/* (c) 2026 ALRI GROUP. Proprietary Core. */\n(function(){\n    var _0x=['VGhpcyBpcyBjb25maWRlbnRpYWw...'];\n    var _d=atob(_0x[0]);\n    new Function(_d)();\n})();"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.5 Embedded HTTP Server (arwe_server & arwe_http)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_server.h, core/arwe_server.c, core/arwe_http.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Micro-server serving .arweb sections from linear memory pointers. Emits optimized headers:"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "Content-Type: Automatically derived from section name",
+                "Content-Security-Policy: Default strict sandbox",
+                "Cache-Control: In-memory immutable asset caching"
+              ]
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.6 Gateway Auto-Registration (arwe_gateway)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_gateway.h, core/arwe_gateway.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: On boot, opens a non-blocking TCP socket to ARWS port 9500, sending an IPC_REGISTER message:"
+            },
+            {
+              "type": "code",
+              "language": "",
+              "code": "IPC_REGISTER <app_name> /* GET <route.host> production proxy=http://127.0.0.1:<port>"
+            },
+            {
+              "type": "paragraph",
+              "text": "Ensures zero-touch configuration: booting an ARWE app immediately makes it live across the global reverse proxy."
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.7 Declarative Config Parser (arwe_config)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_config.h, core/arwe_config.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: Robust INI/ARWE dialect parser enforcing strict buffer safety limits (ARWE_CFG_MAX_FILE = 64KB, ARWE_CFG_MAX_KEYS = 256)."
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "5.8 Full-Stack API Server & memfd Handoff (arwe_api)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Files: core/arwe_api.h, core/arwe_api.c, core/arwe_server.c"
+            },
+            {
+              "type": "paragraph",
+              "text": "Purpose: SPEC-06 public SDK for declarative routes and middlewares, an authenticated AF_UNIX event loop (ArPoll), and the sealed-memfd handoff used by ARWS for zero-copy static serving."
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "SDK"
+            },
+            {
+              "type": "code",
+              "language": "c",
+              "code": "arwe_api_options_t opts = {\n    .struct_version = ARWE_SERVER_API_ABI_VERSION,\n    .struct_size = sizeof(opts),\n    .biz_workers = 4,\n    .max_body_bytes = ARWE_API_MAX_BODY_DEFAULT,\n    .header_timeout_ms = 5000,\n    .unix_sock_path = \"/run/alrios/arws/myapp.sock\", /* NULL = default */\n};\narwe_api_configure(app, &opts);\narwe_api_use(app, \"/api\", middleware, NULL);\narwe_api_get(app, \"/api/users/:id\", handler, NULL);"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "arwe_api_start(app) runs the AF_UNIX event loop (blocking); arwe_api_stop(app) stops it.",
+                "Peer identity is verified with SO_PEERCRED + ACL (ar_ipc_unix_accept_authenticated); the default socket lives under /run/alrios/arws/<sanitized-app>.sock.",
+                "Request bodies are capped by max_body_bytes (default 1 MiB); CRLF injection is rejected in headers.",
+                "The server never falls back to an SPA for unknown paths: missing routes return 404."
+              ]
+            },
+            {
+              "type": "heading",
+              "level": 4,
+              "text": "memfd handoff (arwe_server_register_memfd)"
+            },
+            {
+              "type": "paragraph",
+              "text": "Static routes are concatenated into one buffer and sealed with ar_memfd_create_sealed() (AR_MEMFD_SEAL_ALL_IMMUTABLE). An ar_ipc_memfd_manifest_t describes every slice (route_path, content_type, offset, size, crc32, cache_policy). The manifest + live fd are sent to ARWS over the authenticated control socket (IPC_REGISTER_MEMFD); ARWS verifies the seal and installs one route per method (GET, HEAD). The memfd is reference-counted (ArwsMemfdRef) and closed only when the last route/dispatch reference is released."
+            },
+            {
+              "type": "paragraph",
+              "text": "Cache policies: AR_MEMFD_CACHE_NO_STORE, AR_MEMFD_CACHE_NO_CACHE (precomputed ETag + 304), AR_MEMFD_CACHE_IMMUTABLE (public, max-age=31536000, immutable)."
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "6-webassembly-wasm-integration",
+          "order": 8,
+          "title": "6. WebAssembly (WASM) Integration",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "ARWE applications can embed WASM micro-engines directly into the container section table. The included runtime bridge runtime/arwe-engine.js exposes two-way communication:"
+            },
+            {
+              "type": "code",
+              "language": "javascript",
+              "code": "// arwe-engine.js client usage\nconst bridge = await ARWE.loadModule('calc.wasm');\nconst result = bridge.instance.exports.compute(100000);"
+            },
+            {
+              "type": "paragraph",
+              "text": "Supported languages for WASM units:"
+            },
+            {
+              "type": "list",
+              "ordered": false,
+              "items": [
+                "C (compiled via emcc / clang --target=wasm32)",
+                "C++",
+                "Rust (wasm-pack / cargo build --target wasm32-unknown-unknown)",
+                "Go (GOOS=js GOARCH=wasm)"
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "7-obfuscation-intellectual-property-protection",
+          "order": 9,
+          "title": "7. Obfuscation & Intellectual Property Protection",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "When obfuscate=yes is set on a unit:"
+            },
+            {
+              "type": "list",
+              "ordered": true,
+              "items": [
+                "The builder reads the compiled JavaScript output.",
+                "The code is compressed and encoded into Base64 blocks.",
+                "A polyfill-safe self-invoking loader is wrapped around the payload.",
+                "Mandatory legal assertions from ALRI Group and the application author are prepended as immutable file comments."
+              ]
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "8-cli-reference-arwe-build",
+          "order": 10,
+          "title": "8. CLI Reference (arwe_build)",
+          "blocks": [
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "# Build .arweb containers from config.arwe in current directory\narwe_build build\n\n# Build to explicit output directory\narwe_build build -o /tmp/output/\n\n# Mount and start serving immediately\narwe_build mount\n\n# Inspect sections and CRC32 of an existing .arweb file\narwe_build info build/main.arweb\n\n# Validate binary container integrity\narwe_build verify build/main.arweb"
+            },
+            {
+              "type": "divider"
+            }
+          ]
+        },
+        {
+          "id": "9-build-packaging",
+          "order": 11,
+          "title": "9. Build & Packaging",
+          "blocks": [
+            {
+              "type": "heading",
+              "level": 3,
+              "text": "Compilation"
+            },
+            {
+              "type": "code",
+              "language": "bash",
+              "code": "gcc -O2 \\\n  -I. -Iinclude -Icore \\\n  -I../../ALRIOS/arkernel/include \\\n  -I../../ALRIOS/arkernel/os/include \\\n  -o $STAGING/arwe_build \\\n  tools/arwe_build.c core/arwe_core.c core/arwe_server.c \\\n  core/arwe_http.c core/arwe_gateway.c core/arwe_builder.c \\\n  core/arwe_obfuscator.c core/arwe_pack.c core/arwe_config.c \\\n  -L$ARCORE/lib -larkernel -lssl -lcrypto"
+            },
+            {
+              "type": "heading",
+              "level": 3,
+              "text": ".arapp Manifest (arwe.arappmake)"
+            },
+            {
+              "type": "code",
+              "language": "json",
+              "code": "{\n  \"name\": \"arwe\",\n  \"version\": \"0.2.3\",\n  \"runtime\": \"native\",\n  \"entry\": \"arwe_build\",\n  \"files\": [\"arwe_build\", \"arwe.h\"],\n  \"description\": \"Runtime Nativo Web e Servidor de Containers .arweb\",\n  \"commands\": [\"status\", \"routes\", \"ping\"]\n}"
+            },
+            {
+              "type": "divider"
+            },
+            {
+              "type": "paragraph",
+              "text": "Document generated from source code analysis of ARWE v0.2.3. Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "source": {
+    "docs_ref": "6a0e8bece1f7317c23721c36dc83e552ad39fce8",
+    "docs_updated_at": "2026-12-10T14:35:14.000Z",
+    "ownership": {
+      "path": "alri-responsibility.arord",
+      "sha256": "1d96a98b94dce64d0c0543999323216e185fb3cbc50a9fad689458f5ac955046"
+    }
+  }
+}
