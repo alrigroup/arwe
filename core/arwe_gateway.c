@@ -144,13 +144,37 @@ static int gw_register_host_routes(int fd, const char *name, const char *host,
     }
   }
 
-  /* 2. Cadastra todas as rotas específicas conhecidas do servidor */
+  /* 2. Cadastra todas as rotas específicas conhecidas do servidor.
+     Se route.path for um prefixo específico (ex: /restrict-area*), não
+     registra rotas fora desse prefixo (como /robots.txt ou /sitemap.xml)
+     para não sobrescrever outro app no mesmo host. */
+  size_t prefix_len = 0;
+  int has_subpath_prefix = 0;
+  if (host_cfg.route_path[0] == '/' &&
+      strcmp(host_cfg.route_path, "/") != 0 &&
+      strcmp(host_cfg.route_path, "/*") != 0) {
+    has_subpath_prefix = 1;
+    prefix_len = strlen(host_cfg.route_path);
+    if (prefix_len > 0 && host_cfg.route_path[prefix_len - 1] == '*') {
+      prefix_len--;
+    }
+    while (prefix_len > 1 && host_cfg.route_path[prefix_len - 1] == '/') {
+      prefix_len--;
+    }
+  }
+
   if (server) {
     int n = arwe_server_route_count(server);
     for (int i = 0; i < n; i++) {
       const arwe_route_t *r = arwe_server_route(server, i);
       if (!r || !r->path || r->path[0] == '\0')
         continue;
+
+      if (has_subpath_prefix &&
+          (strncmp(r->path, host_cfg.route_path, prefix_len) != 0 ||
+           (r->path[prefix_len] != '\0' && r->path[prefix_len] != '/'))) {
+        continue;
+      }
 
       if (gw_register_single_route(fd, name, r->path, &host_cfg) == 0) {
         printf("[arwe] registered GET %s host=%s -> proxy://%s:%u\n", r->path,
