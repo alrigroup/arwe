@@ -501,6 +501,7 @@ static int assemble_arweb(arwe_unit_t *u, const char *approot,
         /* SEO & Static Assets: robots.txt, sitemap.xml, favicon.ico, logo.png */
         const char *seo_files[] = {
             "robots.txt", "sitemap.xml", "favicon.ico", "favicon.svg", "site.webmanifest",
+            "favicon-32x32.png", "icon-192.png", "icon-512.png",
             "logo.png", "logo.svg", "og.png", "apple-touch-icon.png", "LICENSE.txt",
             "fonts/space-grotesk.woff2", "fonts/syne.woff2", "fonts/jetbrains-mono.woff2",
             "fonts/OFL-spacegrotesk.txt", "fonts/OFL-syne.txt", "fonts/OFL-jetbrainsmono.txt",

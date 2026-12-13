@@ -407,7 +407,8 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                 content_type = "font/woff2";
             } else if (nlen > 5 && strcmp(views[i].name + nlen - 5, ".json") == 0) {
                 content_type = "application/json; charset=utf-8";
-            } else if (nlen > 9 && strcmp(views[i].name + nlen - 9, ".manifest") == 0) {
+            } else if ((nlen > 9 && strcmp(views[i].name + nlen - 9, ".manifest") == 0) ||
+                       (nlen > 12 && strcmp(views[i].name + nlen - 12, ".webmanifest") == 0)) {
                 content_type = "application/manifest+json; charset=utf-8";
             }
             arwe_server_add_route(s, server_own_path(s, static_route), views[i].data,
