@@ -111,6 +111,7 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     const char *compile = arwe_cfg_find_def(cfg, sect, "compile", "");
     const char *langs = arwe_cfg_find_def(cfg, sect, "compile.lang", "");
     const char *obf = arwe_cfg_find_def(cfg, sect, "obfuscate", "no");
+    const char *spa = arwe_cfg_find_def(cfg, sect, "spa.routes", "");
     const char *cpy = arwe_cfg_find_def(cfg, sect, "copyright", "");
     if (!cpy || cpy[0] == '\0') {
         cpy = arwe_cfg_find_def(cfg, "app", "copyright", "");
@@ -148,6 +149,13 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     }
 
     u->obfuscate = (strcmp(obf, "yes") == 0 || strcmp(obf, "true") == 0);
+
+    if (spa && spa[0] != '\0') {
+        size_t sl = strlen(spa);
+        if (sl > sizeof(u->spa_routes) - 1) sl = sizeof(u->spa_routes) - 1;
+        memcpy(u->spa_routes, spa, sl);
+        u->spa_routes[sl] = '\0';
+    }
 
     if (cpy && cpy[0] != '\0') {
         size_t cl = strlen(cpy);
