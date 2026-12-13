@@ -695,6 +695,8 @@ int arwe_builder_execute_out(arwe_app_t *app, const char *out_dir) {
                 rc = build_vite(u, app->root, build_dir, err, sizeof(err));
             else if (strcmp(u->langs[l], "rust") == 0)
                 rc = build_rust(u, app->root, build_dir, err, sizeof(err));
+            else if (strcmp(u->langs[l], "html") == 0 || strcmp(u->langs[l], "none") == 0)
+                rc = 0;
             else {
                 snprintf(err, sizeof(err), "unknown lang '%s'", u->langs[l]);
                 rc = -1;
