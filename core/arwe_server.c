@@ -121,6 +121,9 @@ struct arwe_server {
     int owned_path_cap;
     uint8_t *owned_htmls[16];
     int owned_html_count;
+    char spa_prefixes[16][64];
+    int spa_prefix_count;
+    int spa_html_route_idx;
 };
 
 static const char *cache_header(arwe_cache_t c) {
@@ -177,6 +180,7 @@ arwe_server_t *arwe_server_create(void) {
     atomic_init(&s->accepting, 0);
     atomic_init(&s->stop_requested, 0);
     s->listening_fd = -1;
+    s->spa_html_route_idx = -1;
     s->queue_mutex = ar_mutex_create();
     s->queue_cond = ar_cond_create();
     if (!s->queue_mutex || !s->queue_cond) {
@@ -453,6 +457,37 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                                       "text/html; charset=utf-8",
                                       ARWE_CACHE_NO_CACHE);
             }
+            if (unit->spa_routes[0] != '\0') {
+                s->spa_html_route_idx = s->route_count - 1;
+                char sbuf[512];
+                snprintf(sbuf, sizeof(sbuf), "%s", unit->spa_routes);
+                char *sp = sbuf;
+                while (*sp) {
+                    while (*sp == ' ' || *sp == '\t' || *sp == ',') sp++;
+                    if (!*sp) break;
+                    char *tok = sp;
+                    while (*sp && *sp != ' ' && *sp != '\t' && *sp != ',') sp++;
+                    char saved = *sp;
+                    *sp = '\0';
+                    size_t tl = strlen(tok);
+                    if (tl >= 2 && tok[tl - 2] == '/' && tok[tl - 1] == '*') {
+                        if (s->spa_prefix_count < 16 && tl - 1 < sizeof(s->spa_prefixes[0])) {
+                            memcpy(s->spa_prefixes[s->spa_prefix_count], tok, tl - 1);
+                            s->spa_prefixes[s->spa_prefix_count][tl - 1] = '\0';
+                            s->spa_prefix_count++;
+                        }
+                        if (tl > 2) {
+                            tok[tl - 2] = '\0';
+                            arwe_server_add_route(s, server_own_path(s, tok), final_html, final_len,
+                                                  "text/html; charset=utf-8", ARWE_CACHE_NO_CACHE);
+                        }
+                    } else if (tl > 0) {
+                        arwe_server_add_route(s, server_own_path(s, tok), final_html, final_len,
+                                              "text/html; charset=utf-8", ARWE_CACHE_NO_CACHE);
+                    }
+                    if (saved) sp++;
+                }
+            }
         }
     }
     return 0;
@@ -478,6 +513,15 @@ static arwe_route_t *find_route(arwe_server_t *s, const char *path,
         const char *rp = s->routes[idx].path;
         if (rp && strlen(rp) == path_len && memcmp(rp, path, path_len) == 0) {
             return &s->routes[idx];
+        }
+    }
+    if (s->spa_html_route_idx >= 0 && s->spa_html_route_idx < s->route_count) {
+        for (int i = 0; i < s->spa_prefix_count; i++) {
+            const char *pfx = s->spa_prefixes[i];
+            size_t pl = strlen(pfx);
+            if (path_len >= pl && memcmp(path, pfx, pl) == 0) {
+                return &s->routes[s->spa_html_route_idx];
+            }
         }
     }
     return NULL;
@@ -859,6 +903,7 @@ int arwe_server_run(arwe_server_t *s, const char *bind, uint16_t port) {
     if (abort_start) {
         atomic_store(&s->accepting, 0);
         s->listening_fd = -1;
+    s->spa_html_route_idx = -1;
         ar_socket_close(fd);
         return 0;
     }
@@ -901,6 +946,7 @@ int arwe_server_run(arwe_server_t *s, const char *bind, uint16_t port) {
     /* Shutdown */
     int lfd = s->listening_fd;
     s->listening_fd = -1;
+    s->spa_html_route_idx = -1;
     if (lfd >= 0) {
         ar_socket_close(lfd);
     }
