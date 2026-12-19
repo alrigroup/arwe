@@ -117,6 +117,7 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
     size_t r = 0;
     int in_single_comment = 0;
     int in_multi_comment = 0;
+    char last_sig = '\0';
 
     while (r < src_len) {
         char c = js_src[r];
@@ -127,6 +128,7 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
                 in_single_comment = 0;
                 if (w > 0 && out[w - 1] != '\n' && out[w - 1] != ';' && out[w - 1] != '{' && out[w - 1] != '}') {
                     out[w++] = '\n';
+                    last_sig = '\n';
                 }
             }
             r++;
@@ -152,6 +154,37 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
             } else if (next == '*') {
                 in_multi_comment = 1;
                 r += 2;
+                continue;
+            } else if (last_sig == '\0' || strchr("(,=:[!&|?{};\n+-*%^~<>", last_sig) != NULL) {
+                /* Regex literal: preserve intact without stripping comment sequences inside */
+                int in_char_class = 0;
+                out = ensure_cap(out, &cap, w + 16);
+                out[w++] = '/';
+                r++;
+                while (r < src_len) {
+                    out = ensure_cap(out, &cap, w + 16);
+                    char rc = js_src[r++];
+                    out[w++] = rc;
+                    if (rc == '\\') {
+                        if (r < src_len) out[w++] = js_src[r++];
+                        continue;
+                    }
+                    if (rc == '[') {
+                        in_char_class = 1;
+                        continue;
+                    }
+                    if (rc == ']') {
+                        in_char_class = 0;
+                        continue;
+                    }
+                    if (rc == '/' && !in_char_class) {
+                        break;
+                    }
+                    if (rc == '\n' || rc == '\r') {
+                        break;
+                    }
+                }
+                last_sig = '/';
                 continue;
             }
         }
@@ -180,12 +213,16 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
                 out[w++] = sc;
                 r++;
             }
+            last_sig = quote;
             continue;
         }
 
         /* Normal character */
         out = ensure_cap(out, &cap, w + 16);
         out[w++] = c;
+        if (!isspace((unsigned char)c) || c == '\n') {
+            last_sig = c;
+        }
         r++;
     }
 
