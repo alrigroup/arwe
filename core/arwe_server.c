@@ -13,6 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <unistd.h>
 
 #include "arwe_http.h"
 #include "arwe_pack.h"
@@ -124,6 +130,12 @@ struct arwe_server {
     char spa_prefixes[16][64];
     int spa_prefix_count;
     int spa_html_route_idx;
+    /* Privilege-segmented asset gate (06-privilege-segmented-code-delivery.md) */
+    char arauth_host[128];
+    int  arauth_port;
+    char arauth_token_file[512];
+    char auth_login_url[256];
+    char auth_public_origin[256];
 };
 
 static const char *cache_header(arwe_cache_t c) {
@@ -132,6 +144,8 @@ static const char *cache_header(arwe_cache_t c) {
             return "public, max-age=31536000, immutable";
         case ARWE_CACHE_NO_CACHE:
             return "no-cache";
+        case ARWE_CACHE_PRIVATE_NO_STORE:
+            return "private, no-store";
         default:
             return "no-store";
     }
@@ -196,6 +210,21 @@ arwe_server_t *arwe_server_create(void) {
 
 void arwe_server_set_cache_busting(arwe_server_t *s, int enabled) {
     if (s) s->cache_busting = enabled ? 1 : 0;
+}
+
+void arwe_server_configure_auth(arwe_server_t *s, const char *arauth_host,
+                                int arauth_port, const char *token_file,
+                                const char *login_url, const char *public_origin) {
+    if (!s) return;
+    snprintf(s->arauth_host, sizeof(s->arauth_host), "%s",
+             (arauth_host && arauth_host[0]) ? arauth_host : "127.0.0.1");
+    s->arauth_port = (arauth_port > 0) ? arauth_port : 9550;
+    snprintf(s->arauth_token_file, sizeof(s->arauth_token_file), "%s",
+             (token_file && token_file[0]) ? token_file : "/opt/alrios/arcore/data/arapiauth/service-token.key");
+    snprintf(s->auth_login_url, sizeof(s->auth_login_url), "%s",
+             (login_url && login_url[0]) ? login_url : "https://auth.alrigroup.com/login");
+    snprintf(s->auth_public_origin, sizeof(s->auth_public_origin), "%s",
+             (public_origin && public_origin[0]) ? public_origin : "");
 }
 
 int arwe_server_set_notfound_route(arwe_server_t *s, const arwe_route_t *route) {
@@ -313,6 +342,10 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
     arwe_pack_section_t views[ARWE_ARWEB_MAX_SECTIONS];
     int n = arwe_pack_index(arweb, arweb_len, views, ARWE_ARWEB_MAX_SECTIONS);
     if (n <= 0) return -1;
+
+    int pre_route_count = s->route_count;
+    arwe_cache_t asset_cache = (unit->auth_tier >= 1) ? ARWE_CACHE_PRIVATE_NO_STORE : ARWE_CACHE_IMMUTABLE;
+    arwe_cache_t html_cache = (unit->auth_tier >= 1) ? ARWE_CACHE_PRIVATE_NO_STORE : ARWE_CACHE_NO_CACHE;
 
     char wasm_route[80];
     const char *route = unit->route[0] ? unit->route : "/";
@@ -451,11 +484,11 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
         } else {
             arwe_server_add_route(s, server_own_path(s, route), final_html, final_len,
                                   "text/html; charset=utf-8",
-                                  ARWE_CACHE_NO_CACHE);
+                                  html_cache);
             if (strcmp(route, "/") == 0) {
                 arwe_server_add_route(s, "/", final_html, final_len,
                                       "text/html; charset=utf-8",
-                                      ARWE_CACHE_NO_CACHE);
+                                      html_cache);
             }
             if (unit->spa_routes[0] != '\0') {
                 s->spa_html_route_idx = s->route_count - 1;
@@ -479,17 +512,29 @@ int arwe_server_load_arweb(arwe_server_t *s, const arwe_unit_t *unit,
                         if (tl > 2) {
                             tok[tl - 2] = '\0';
                             arwe_server_add_route(s, server_own_path(s, tok), final_html, final_len,
-                                                  "text/html; charset=utf-8", ARWE_CACHE_NO_CACHE);
+                                                  "text/html; charset=utf-8", html_cache);
                         }
                     } else if (tl > 0) {
                         arwe_server_add_route(s, server_own_path(s, tok), final_html, final_len,
-                                              "text/html; charset=utf-8", ARWE_CACHE_NO_CACHE);
+                                              "text/html; charset=utf-8", html_cache);
                     }
                     if (saved) sp++;
                 }
             }
         }
     }
+
+    /* Enforce privilege-segmented auth metadata & private, no-store cache on all routes added by this unit */
+    if (unit->auth_tier >= 1) {
+        for (int ri = pre_route_count; ri < s->route_count; ri++) {
+            s->routes[ri].auth_tier = unit->auth_tier;
+            s->routes[ri].auth_min_asal = (unit->auth_min_asal > 0) ? unit->auth_min_asal : 1;
+            snprintf(s->routes[ri].auth_required_flags, sizeof(s->routes[ri].auth_required_flags),
+                     "%s", unit->auth_required_flags);
+            s->routes[ri].cache = ARWE_CACHE_PRIVATE_NO_STORE;
+        }
+    }
+    (void)asset_cache;
     return 0;
 }
 
@@ -540,11 +585,13 @@ static size_t build_head(char *out, size_t cap, int status,
     if (etag && etag[0] != '\0') {
         snprintf(et_line, sizeof(et_line), "ETag: %s\r\n", etag);
     }
+    const char *vary_line = (cache == ARWE_CACHE_PRIVATE_NO_STORE) ? "Vary: Cookie\r\n" : "";
     int n = snprintf(out, cap,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: %s\r\n"
+        "%s"
         "X-Content-Type-Options: nosniff\r\n"
         "X-Frame-Options: SAMEORIGIN\r\n"
         "Content-Security-Policy: default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; "
@@ -560,6 +607,7 @@ static size_t build_head(char *out, size_t cap, int status,
         "\r\n",
         status, status_text, ct,
         body_len, cache_header(cache),
+        vary_line,
         et_line,
         keep_alive ? "keep-alive" : "close");
     if (n < 0) n = 0;
@@ -605,6 +653,218 @@ static int send_head_and_body(int fd, const void *head, size_t hlen,
         return -1;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Privilege-Segmented Asset Gate (fail-closed via arauth loopback)   */
+/* ------------------------------------------------------------------ */
+
+static int extract_cookie_value(const arwe_http_req_t *req, const char *name,
+                                char *out, size_t out_sz) {
+    if (!req || !name || !out || out_sz < 2) return -1;
+    out[0] = '\0';
+    size_t nlen = strlen(name);
+    for (int i = 0; i < req->header_count; i++) {
+        if (req->headers[i].id != ARWE_HTTP_H_COOKIE) continue;
+        const char *p = req->headers[i].value;
+        const char *end = p + req->headers[i].value_len;
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == ';')) p++;
+            if (p >= end) break;
+            const char *eq = p;
+            while (eq < end && *eq != '=' && *eq != ';') eq++;
+            if (eq < end && *eq == '=') {
+                size_t klen = (size_t)(eq - p);
+                const char *val = eq + 1;
+                const char *vend = val;
+                while (vend < end && *vend != ';') vend++;
+                if (klen == nlen && memcmp(p, name, nlen) == 0) {
+                    size_t vlen = (size_t)(vend - val);
+                    if (vlen > 0 && vlen < out_sz) {
+                        memcpy(out, val, vlen);
+                        out[vlen] = '\0';
+                        return 0;
+                    }
+                }
+                p = vend;
+            } else {
+                p = eq;
+            }
+        }
+    }
+    return -1;
+}
+
+static int req_accepts_html(const arwe_http_req_t *req, const char *path, size_t path_len) {
+    if (path_len >= 3 && memcmp(path + path_len - 3, ".js", 3) == 0) return 0;
+    if (path_len >= 4 && memcmp(path + path_len - 4, ".css", 4) == 0) return 0;
+    if (path_len >= 5 && memcmp(path + path_len - 5, ".wasm", 5) == 0) return 0;
+    if (path_len >= 5 && memcmp(path + path_len - 5, ".json", 5) == 0) return 0;
+    if (path_len >= 6 && memcmp(path + path_len - 6, ".arweb", 6) == 0) return 0;
+    for (int i = 0; i < req->header_count; i++) {
+        if (req->headers[i].name_len == 6 &&
+            strncasecmp(req->headers[i].name, "Accept", 6) == 0) {
+            if (req->headers[i].value_len >= 9) {
+                char abuf[256];
+                size_t al = req->headers[i].value_len < sizeof(abuf) - 1 ? req->headers[i].value_len : sizeof(abuf) - 1;
+                memcpy(abuf, req->headers[i].value, al);
+                abuf[al] = '\0';
+                if (strstr(abuf, "text/html") != NULL) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int read_token_file(const char *path, char *out, size_t out_sz) {
+    if (!path || !path[0] || !out || out_sz < 2) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(out, 1, out_sz - 1, f);
+    fclose(f);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
+    out[n] = '\0';
+    return (n > 0) ? 0 : -1;
+}
+
+static int json_has_flag(const char *json, const char *flag) {
+    if (!json || !flag || !flag[0]) return 0;
+    const char *fp = strstr(json, "\"flags\"");
+    if (!fp) return 0;
+    const char *lb = strchr(fp, '[');
+    if (!lb) return 0;
+    const char *rb = strchr(lb, ']');
+    if (!rb) return 0;
+    char needle[128];
+    int nl = snprintf(needle, sizeof(needle), "\"%s\"", flag);
+    if (nl <= 0 || (size_t)nl >= sizeof(needle)) return 0;
+    const char *hit = strstr(lb, needle);
+    return (hit && hit < rb) ? 1 : 0;
+}
+
+static int verify_flags_csv(const char *json, const char *csv) {
+    if (!csv || !csv[0]) return 1;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", csv);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        size_t l = strlen(tok);
+        while (l > 0 && (tok[l - 1] == ' ' || tok[l - 1] == '\t')) tok[--l] = '\0';
+        if (l == 0) continue;
+        if (json_has_flag(json, tok)) return 1;
+    }
+    return 0;
+}
+
+/* Returns: 0 = allowed, 401 = unauthenticated, 403 = forbidden (fail-closed on any error) */
+static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *req,
+                                 const arwe_route_t *r) {
+    if (!r || r->auth_tier < 1) return 0;
+
+    char session_tok[2048];
+    if (extract_cookie_value(req, "ar_session", session_tok, sizeof(session_tok)) != 0 &&
+        extract_cookie_value(req, "__Host-arsession", session_tok, sizeof(session_tok)) != 0 &&
+        extract_cookie_value(req, "arsession", session_tok, sizeof(session_tok)) != 0) {
+        return 401;
+    }
+
+    char svc_tok[256];
+    const char *env_tok = getenv("ARAUTH_SERVICE_TOKEN");
+    if (env_tok && env_tok[0]) {
+        snprintf(svc_tok, sizeof(svc_tok), "%s", env_tok);
+    } else if (read_token_file(s->arauth_token_file[0] ? s->arauth_token_file : "/opt/alrios/arcore/data/arapiauth/service-token.key",
+                               svc_tok, sizeof(svc_tok)) != 0) {
+        return 401;
+    }
+
+    const char *host = s->arauth_host[0] ? s->arauth_host : "127.0.0.1";
+    int port = (s->arauth_port > 0) ? s->arauth_port : 9550;
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return 401;
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
+        connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sock);
+        return 401;
+    }
+
+    char body[2304];
+    int blen = snprintf(body, sizeof(body), "{\"session_token\":\"%s\"}", session_tok);
+    char hreq[3072];
+    int hlen = snprintf(hreq, sizeof(hreq),
+        "POST /api/v1/auth/session/verify HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Content-Type: application/json\r\n"
+        "X-ARAUTH-Service-Token: %s\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n%s",
+        host, port, svc_tok, blen, body);
+
+    ssize_t sent = 0;
+    while (sent < hlen) {
+        ssize_t n = send(sock, hreq + sent, (size_t)(hlen - sent), 0);
+        if (n <= 0) { close(sock); return 401; }
+        sent += n;
+    }
+
+    char resp[8192];
+    size_t rtot = 0;
+    while (rtot < sizeof(resp) - 1) {
+        ssize_t n = recv(sock, resp + rtot, sizeof(resp) - 1 - rtot, 0);
+        if (n <= 0) break;
+        rtot += (size_t)n;
+    }
+    close(sock);
+    resp[rtot] = '\0';
+
+    if (strncmp(resp, "HTTP/1.", 7) != 0 || strstr(resp, " 200 ") == NULL) return 401;
+    const char *jb = strstr(resp, "\r\n\r\n");
+    if (!jb) return 401;
+    jb += 4;
+    if (strstr(jb, "\"valid\":true") == NULL && strstr(jb, "\"valid\": true") == NULL) return 401;
+
+    int asal = 1;
+    const char *ap = strstr(jb, "\"asal\"");
+    if (ap) {
+        const char *col = strchr(ap, ':');
+        if (col) {
+            col++;
+            while (*col == ' ' || *col == '\t') col++;
+            if (*col >= '0' && *col <= '9') asal = *col - '0';
+        }
+    }
+    if (r->auth_min_asal > 0 && asal < r->auth_min_asal) return 403;
+    if (r->auth_required_flags[0] != '\0' && !verify_flags_csv(jb, r->auth_required_flags)) return 403;
+    return 0;
+}
+
+static void url_encode_path(const char *in, size_t in_len, char *out, size_t out_sz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (size_t i = 0; i < in_len && o + 4 < out_sz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[(c >> 4) & 0xF];
+            out[o++] = hex[c & 0xF];
+        }
+    }
+    out[o] = '\0';
 }
 
 /* ------------------------------------------------------------------ */
@@ -711,6 +971,76 @@ static void handle_client_conn(arwe_server_t *s, int fd) {
             if (!keep_alive) { ar_socket_close(fd); return; }
             total = 0;
             continue;
+        }
+
+        /* Privilege-Segmented Asset Gate (06-privilege-segmented-code-delivery.md) */
+        if (r->auth_tier >= 1) {
+            int auth_rc = arwe_check_route_auth(s, &req, r);
+            if (auth_rc == 401) {
+                char hbuf[4096];
+                if (req_accepts_html(&req, clean_path, clean_len)) {
+                    const char *login_base = s->auth_login_url[0] ? s->auth_login_url : "https://auth.alrigroup.com/login";
+                    char cont_raw[1024];
+                    size_t origin_len = 0;
+                    if (s->auth_public_origin[0]) {
+                        origin_len = (size_t)snprintf(cont_raw, sizeof(cont_raw), "%s", s->auth_public_origin);
+                    }
+                    size_t copy_pl = clean_len < (sizeof(cont_raw) - origin_len - 1) ? clean_len : (sizeof(cont_raw) - origin_len - 1);
+                    memcpy(cont_raw + origin_len, clean_path, copy_pl);
+                    cont_raw[origin_len + copy_pl] = '\0';
+                    char cont_enc[2048];
+                    url_encode_path(cont_raw, strlen(cont_raw), cont_enc, sizeof(cont_enc));
+                    int hn = snprintf(hbuf, sizeof(hbuf),
+                        "HTTP/1.1 302 Found\r\n"
+                        "Location: %s?continue=%s\r\n"
+                        "Content-Length: 0\r\n"
+                        "Cache-Control: private, no-store\r\n"
+                        "Vary: Cookie\r\n"
+                        "X-Content-Type-Options: nosniff\r\n"
+                        "Connection: %s\r\n\r\n",
+                        login_base, cont_enc, keep_alive ? "keep-alive" : "close");
+                    if (hn > 0) send_head_and_body(fd, hbuf, (size_t)hn, NULL, 0);
+                } else {
+                    static const char body401[] = "{\"error\":\"unauthorized\"}";
+                    size_t bl = sizeof(body401) - 1;
+                    size_t hlen = build_head(hbuf, sizeof(hbuf), 401, "Unauthorized",
+                                             "application/json; charset=utf-8", bl,
+                                             ARWE_CACHE_PRIVATE_NO_STORE, keep_alive, NULL);
+                    send_head_and_body(fd, hbuf, hlen, is_head ? NULL : body401, is_head ? 0 : bl);
+                }
+                if (!keep_alive) { ar_socket_close(fd); return; }
+                total = 0;
+                continue;
+            }
+            if (auth_rc == 403) {
+                char hbuf[4096];
+                if (req_accepts_html(&req, clean_path, clean_len)) {
+                    static const char html403[] =
+                        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                        "<title>403 Access Denied</title>"
+                        "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;"
+                        "justify-content:center;background:#0B0D10;color:#F1F5F9;"
+                        "font-family:system-ui,sans-serif}.c{padding:36px 40px;border:1px solid #222731;"
+                        "border-radius:14px;background:#12151B;text-align:center}h1{margin:0 0 8px;font-size:22px}"
+                        "p{margin:0;color:#94A3B8;font-size:14px}</style></head>"
+                        "<body><div class=\"c\"><h1>403</h1><p>Access Denied</p></div></body></html>";
+                    size_t bl = sizeof(html403) - 1;
+                    size_t hlen = build_head(hbuf, sizeof(hbuf), 403, "Forbidden",
+                                             "text/html; charset=utf-8", bl,
+                                             ARWE_CACHE_PRIVATE_NO_STORE, keep_alive, NULL);
+                    send_head_and_body(fd, hbuf, hlen, is_head ? NULL : html403, is_head ? 0 : bl);
+                } else {
+                    static const char body403[] = "{\"error\":\"forbidden\",\"message\":\"Access Denied\"}";
+                    size_t bl = sizeof(body403) - 1;
+                    size_t hlen = build_head(hbuf, sizeof(hbuf), 403, "Forbidden",
+                                             "application/json; charset=utf-8", bl,
+                                             ARWE_CACHE_PRIVATE_NO_STORE, keep_alive, NULL);
+                    send_head_and_body(fd, hbuf, hlen, is_head ? NULL : body403, is_head ? 0 : bl);
+                }
+                if (!keep_alive) { ar_socket_close(fd); return; }
+                total = 0;
+                continue;
+            }
         }
 
         /* Cache policy: if cache_busting is active, only serve immutable when ?v=<crc32> matches */
@@ -978,6 +1308,11 @@ int arwe_server_register_memfd(const arwe_server_t *s, const arwe_unit_t *unit,
 
     uint32_t count = (uint32_t)s->route_count;
     if (count > AR_IPC_MEMFD_MAX_SLICES) count = AR_IPC_MEMFD_MAX_SLICES;
+
+    /* Never push privilege-gated units into public zero-copy memfd cache */
+    for (uint32_t i = 0; i < count; i++) {
+        if (s->routes[i].auth_tier >= 1) return -1;
+    }
 
     uint64_t total_size = 0;
     for (uint32_t i = 0; i < count; i++) {

@@ -31,9 +31,10 @@
 
 /* Cache policy por rota. */
 typedef enum {
-    ARWE_CACHE_NO_STORE,      /* 200 de erro/aviso */
-    ARWE_CACHE_NO_CACHE,      /* entrada .arhtml: no-cache + ETag */
-    ARWE_CACHE_IMMUTABLE      /* estáticos com hash: immutable 1y */
+    ARWE_CACHE_NO_STORE,         /* 200 de erro/aviso */
+    ARWE_CACHE_NO_CACHE,         /* entrada .arhtml: no-cache + ETag */
+    ARWE_CACHE_IMMUTABLE,        /* estáticos com hash: immutable 1y */
+    ARWE_CACHE_PRIVATE_NO_STORE  /* assets protegidos (Tiers 1–4): private, no-store + Vary: Cookie */
 } arwe_cache_t;
 
 typedef struct {
@@ -44,6 +45,9 @@ typedef struct {
     arwe_cache_t  cache;
     uint32_t      crc32;      /* pré-computado no load (zero recálculo por request) */
     char          etag[16];   /* pré-formatado "\"%08x\"" */
+    int           auth_tier;
+    int           auth_min_asal;
+    char          auth_required_flags[256];
 } arwe_route_t;
 
 typedef struct arwe_server arwe_server_t;
@@ -53,6 +57,11 @@ arwe_server_t *arwe_server_create(void);
 
 /* Ativa/desativa cache-busting nativo (?v=<crc32>) e validacao de query no Cache-Control. */
 void arwe_server_set_cache_busting(arwe_server_t *s, int enabled);
+
+/* Configura verificação fail-closed junto ao arauth para units com auth.tier >= 1. */
+void arwe_server_configure_auth(arwe_server_t *s, const char *arauth_host,
+                                int arauth_port, const char *token_file,
+                                const char *login_url, const char *public_origin);
 
 /* Adiciona uma rota estática à tabela em memória. `path` deve ser uma
    string estável (o servidor não copia). */

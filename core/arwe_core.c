@@ -111,6 +111,9 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     const char *compile = arwe_cfg_find_def(cfg, sect, "compile", "");
     const char *langs = arwe_cfg_find_def(cfg, sect, "compile.lang", "");
     const char *obf = arwe_cfg_find_def(cfg, sect, "obfuscate", "no");
+    const char *auth_tier_s = arwe_cfg_find_def(cfg, sect, "auth.tier", "0");
+    const char *auth_asal_s = arwe_cfg_find_def(cfg, sect, "auth.min_asal", "");
+    const char *auth_flags = arwe_cfg_find_def(cfg, sect, "auth.required_flags", "");
     const char *spa = arwe_cfg_find_def(cfg, sect, "spa.routes", "");
     const char *cpy = arwe_cfg_find_def(cfg, sect, "copyright", "");
     if (!cpy || cpy[0] == '\0') {
@@ -149,6 +152,19 @@ int arwe_unit_fill(arwe_unit_t *u, arwe_cfg_t *cfg) {
     }
 
     u->obfuscate = (strcmp(obf, "yes") == 0 || strcmp(obf, "true") == 0);
+    u->auth_tier = atoi(auth_tier_s);
+    if (u->auth_tier < 0) u->auth_tier = 0;
+    if (u->auth_tier > 4) u->auth_tier = 4;
+    if (auth_asal_s && auth_asal_s[0] != '\0') {
+        u->auth_min_asal = atoi(auth_asal_s);
+    } else {
+        u->auth_min_asal = (u->auth_tier >= 1) ? 1 : 0;
+    }
+    if (auth_flags && auth_flags[0] != '\0') {
+        snprintf(u->auth_required_flags, sizeof(u->auth_required_flags), "%s", auth_flags);
+    } else {
+        u->auth_required_flags[0] = '\0';
+    }
 
     if (spa && spa[0] != '\0') {
         size_t sl = strlen(spa);
@@ -361,6 +377,19 @@ int arwe_mount(arwe_app_t *app) {
     if (!server) return -1;
     arwe_server_set_cache_busting(
         server, arwe_config_get_bool(app, "app", "cache_busting", 0));
+
+    /* Configure privilege-segmented asset gate (from [auth] section or env) */
+    const char *ah = getenv("ARAUTH_HOST");
+    if (!ah || !ah[0]) ah = arwe_config_get(app, "auth", "arauth_host", "127.0.0.1");
+    const char *ap_env = getenv("ARAUTH_PORT");
+    int ap = (ap_env && ap_env[0]) ? atoi(ap_env) : arwe_config_get_int(app, "auth", "arauth_port", 9550);
+    const char *tf = getenv("ARAUTH_TOKEN_FILE");
+    if (!tf || !tf[0]) tf = arwe_config_get(app, "auth", "token_file", "/opt/alrios/arcore/data/arapiauth/service-token.key");
+    const char *lu = getenv("ALRI_AUTH_LOGIN_URL");
+    if (!lu || !lu[0]) lu = arwe_config_get(app, "auth", "login_url", "https://auth.alrigroup.com/login");
+    const char *po = getenv("ALRI_PUBLIC_ORIGIN");
+    if (!po || !po[0]) po = arwe_config_get(app, "auth", "public_origin", "");
+    arwe_server_configure_auth(server, ah, ap, tf, lu, po);
 
     int loaded = 0;
     for (int i = 0; i < arwe_config_unit_count(app); i++) {
