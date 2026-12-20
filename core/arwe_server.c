@@ -808,6 +808,15 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
         return 401;
     }
 
+    size_t tok_len = strlen(session_tok);
+    if (tok_len == 0) return 401;
+    for (size_t i = 0; i < tok_len; i++) {
+        unsigned char c = (unsigned char)session_tok[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return 401;
+    }
+
     char svc_tok[256];
     const char *env_tok = getenv("ARAUTH_SERVICE_TOKEN");
     if (env_tok && env_tok[0]) {
@@ -850,15 +859,21 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
     if (extract_header_value(req, "X-ALRI-Hardware-ID", hwid, sizeof(hwid)) != 0) {
         extract_header_value(req, "User-Agent", hwid, sizeof(hwid));
     }
-    char esc_ip[256], esc_hw[512];
+    char esc_tok[4096], esc_ip[256], esc_hw[512];
+    json_escape_copy(session_tok, esc_tok, sizeof(esc_tok));
     json_escape_copy(client_ip, esc_ip, sizeof(esc_ip));
     json_escape_copy(hwid, esc_hw, sizeof(esc_hw));
 
-    char body[3584];
+    char body[5120];
     int blen = snprintf(body, sizeof(body),
                         "{\"session_token\":\"%s\",\"client_ip\":\"%s\",\"hardware_id\":\"%s\"}",
-                        session_tok, esc_ip, esc_hw);
-    char hreq[4352];
+                        esc_tok, esc_ip, esc_hw);
+    if (blen <= 0 || (size_t)blen >= sizeof(body)) {
+        close(sock);
+        return 401;
+    }
+
+    char hreq[6144];
     int hlen = snprintf(hreq, sizeof(hreq),
         "POST /api/v1/auth/session/verify HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
@@ -867,6 +882,10 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
         "Content-Length: %d\r\n"
         "Connection: close\r\n\r\n%s",
         host, port, svc_tok, blen, body);
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hreq)) {
+        close(sock);
+        return 401;
+    }
 
     ssize_t sent = 0;
     while (sent < hlen) {
@@ -887,20 +906,30 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
     close(sock);
     resp[rtot] = '\0';
 
-    if (strncmp(resp, "HTTP/1.", 7) != 0 || strstr(resp, " 200 ") == NULL) { free(resp); return 401; }
+    if (rtot < 13 || strncmp(resp, "HTTP/1.", 7) != 0 ||
+        (resp[7] != '0' && resp[7] != '1') ||
+        strncmp(resp + 8, " 200 ", 5) != 0) {
+        free(resp);
+        return 401;
+    }
     const char *jb = strstr(resp, "\r\n\r\n");
     if (!jb) { free(resp); return 401; }
     jb += 4;
     if (strstr(jb, "\"valid\":true") == NULL && strstr(jb, "\"valid\": true") == NULL) { free(resp); return 401; }
 
-    int asal = 1;
+    int asal = 0;
     const char *ap = strstr(jb, "\"asal\"");
     if (ap) {
         const char *col = strchr(ap, ':');
         if (col) {
             col++;
             while (*col == ' ' || *col == '\t') col++;
-            if (*col >= '0' && *col <= '9') asal = *col - '0';
+            char *endp = NULL;
+            errno = 0;
+            long parsed_asal = strtol(col, &endp, 10);
+            if (errno == 0 && endp != col && parsed_asal >= 0 && parsed_asal <= 1000000) {
+                asal = (int)parsed_asal;
+            }
         }
     }
     if (r->auth_min_asal > 0 && asal < r->auth_min_asal) { free(resp); return 403; }
@@ -913,9 +942,10 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
         if (!tp) { free(resp); return 403; }
         const char *col = strchr(tp, ':');
         if (!col) { free(resp); return 403; }
-        const char *q1 = strchr(col, '"');
-        if (!q1) { free(resp); return 403; }
-        q1++;
+        const char *p = col + 1;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '"') { free(resp); return 403; }
+        const char *q1 = p + 1;
         const char *q2 = strchr(q1, '"');
         if (!q2) { free(resp); return 403; }
         size_t tlen = (size_t)(q2 - q1);
