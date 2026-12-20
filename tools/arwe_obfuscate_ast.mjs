@@ -68,7 +68,7 @@ const result = JavaScriptObfuscator.obfuscate(rawCode, {
   splitStrings: false,
   stringArray: true,
   stringArrayEncoding: ['base64'],
-  stringArrayThreshold: 0.75,
+  stringArrayThreshold: 1,
   target: 'browser',
 }).getObfuscatedCode();
 
