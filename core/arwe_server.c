@@ -847,6 +847,26 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
     }
     if (r->auth_min_asal > 0 && asal < r->auth_min_asal) return 403;
     if (r->auth_required_flags[0] != '\0' && !verify_flags_csv(jb, r->auth_required_flags)) return 403;
+
+    /* For corporate tiers (>= 2), reject public/default tenant fail-closed */
+    if (r->auth_tier >= 2) {
+        const char *tp = strstr(jb, "\"tenant_id\"");
+        if (!tp) tp = strstr(jb, "\"tenant\"");
+        if (!tp) return 403;
+        const char *col = strchr(tp, ':');
+        if (!col) return 403;
+        const char *q1 = strchr(col, '"');
+        if (!q1) return 403;
+        q1++;
+        const char *q2 = strchr(q1, '"');
+        if (!q2) return 403;
+        size_t tlen = (size_t)(q2 - q1);
+        if (tlen == 0 ||
+            (tlen == 7 && strncmp(q1, "default", 7) == 0) ||
+            (tlen == 6 && strncmp(q1, "public", 6) == 0)) {
+            return 403;
+        }
+    }
     return 0;
 }
 
