@@ -695,6 +695,45 @@ static int extract_cookie_value(const arwe_http_req_t *req, const char *name,
     return -1;
 }
 
+static int extract_header_value(const arwe_http_req_t *req, const char *name,
+                                char *out, size_t out_sz) {
+    if (!req || !name || !out || out_sz < 2) return -1;
+    out[0] = '\0';
+    size_t nlen = strlen(name);
+    for (int i = 0; i < req->header_count; i++) {
+        if (req->headers[i].name_len == nlen &&
+            strncasecmp(req->headers[i].name, name, nlen) == 0) {
+            size_t vlen = req->headers[i].value_len;
+            const char *val = req->headers[i].value;
+            while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+            while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) vlen--;
+            if (vlen >= out_sz) vlen = out_sz - 1;
+            if (vlen > 0) {
+                memcpy(out, val, vlen);
+                out[vlen] = '\0';
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static void json_escape_copy(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] != '\0' && j + 2 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_sz) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c >= 0x20 && c < 0x7f) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
 static int req_accepts_html(const arwe_http_req_t *req, const char *path, size_t path_len) {
     if (path_len >= 3 && memcmp(path + path_len - 3, ".js", 3) == 0) return 0;
     if (path_len >= 4 && memcmp(path + path_len - 4, ".css", 4) == 0) return 0;
@@ -800,9 +839,26 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
         return 401;
     }
 
-    char body[2304];
-    int blen = snprintf(body, sizeof(body), "{\"session_token\":\"%s\"}", session_tok);
-    char hreq[3072];
+    char client_ip[128] = {0};
+    char hwid[256] = {0};
+    if (extract_header_value(req, "CF-Connecting-IP", client_ip, sizeof(client_ip)) != 0) {
+        if (extract_header_value(req, "X-Forwarded-For", client_ip, sizeof(client_ip)) == 0) {
+            char *comma = strchr(client_ip, ',');
+            if (comma) *comma = '\0';
+        }
+    }
+    if (extract_header_value(req, "X-ALRI-Hardware-ID", hwid, sizeof(hwid)) != 0) {
+        extract_header_value(req, "User-Agent", hwid, sizeof(hwid));
+    }
+    char esc_ip[256], esc_hw[512];
+    json_escape_copy(client_ip, esc_ip, sizeof(esc_ip));
+    json_escape_copy(hwid, esc_hw, sizeof(esc_hw));
+
+    char body[3584];
+    int blen = snprintf(body, sizeof(body),
+                        "{\"session_token\":\"%s\",\"client_ip\":\"%s\",\"hardware_id\":\"%s\"}",
+                        session_tok, esc_ip, esc_hw);
+    char hreq[4352];
     int hlen = snprintf(hreq, sizeof(hreq),
         "POST /api/v1/auth/session/verify HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
