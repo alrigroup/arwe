@@ -819,21 +819,23 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
         sent += n;
     }
 
-    char resp[8192];
+    const size_t resp_cap = 262144;
+    char *resp = (char *)malloc(resp_cap);
+    if (!resp) { close(sock); return 401; }
     size_t rtot = 0;
-    while (rtot < sizeof(resp) - 1) {
-        ssize_t n = recv(sock, resp + rtot, sizeof(resp) - 1 - rtot, 0);
+    while (rtot < resp_cap - 1) {
+        ssize_t n = recv(sock, resp + rtot, resp_cap - 1 - rtot, 0);
         if (n <= 0) break;
         rtot += (size_t)n;
     }
     close(sock);
     resp[rtot] = '\0';
 
-    if (strncmp(resp, "HTTP/1.", 7) != 0 || strstr(resp, " 200 ") == NULL) return 401;
+    if (strncmp(resp, "HTTP/1.", 7) != 0 || strstr(resp, " 200 ") == NULL) { free(resp); return 401; }
     const char *jb = strstr(resp, "\r\n\r\n");
-    if (!jb) return 401;
+    if (!jb) { free(resp); return 401; }
     jb += 4;
-    if (strstr(jb, "\"valid\":true") == NULL && strstr(jb, "\"valid\": true") == NULL) return 401;
+    if (strstr(jb, "\"valid\":true") == NULL && strstr(jb, "\"valid\": true") == NULL) { free(resp); return 401; }
 
     int asal = 1;
     const char *ap = strstr(jb, "\"asal\"");
@@ -845,28 +847,30 @@ static int arwe_check_route_auth(const arwe_server_t *s, const arwe_http_req_t *
             if (*col >= '0' && *col <= '9') asal = *col - '0';
         }
     }
-    if (r->auth_min_asal > 0 && asal < r->auth_min_asal) return 403;
-    if (r->auth_required_flags[0] != '\0' && !verify_flags_csv(jb, r->auth_required_flags)) return 403;
+    if (r->auth_min_asal > 0 && asal < r->auth_min_asal) { free(resp); return 403; }
+    if (r->auth_required_flags[0] != '\0' && !verify_flags_csv(jb, r->auth_required_flags)) { free(resp); return 403; }
 
     /* For corporate tiers (>= 2), reject public/default tenant fail-closed */
     if (r->auth_tier >= 2) {
         const char *tp = strstr(jb, "\"tenant_id\"");
         if (!tp) tp = strstr(jb, "\"tenant\"");
-        if (!tp) return 403;
+        if (!tp) { free(resp); return 403; }
         const char *col = strchr(tp, ':');
-        if (!col) return 403;
+        if (!col) { free(resp); return 403; }
         const char *q1 = strchr(col, '"');
-        if (!q1) return 403;
+        if (!q1) { free(resp); return 403; }
         q1++;
         const char *q2 = strchr(q1, '"');
-        if (!q2) return 403;
+        if (!q2) { free(resp); return 403; }
         size_t tlen = (size_t)(q2 - q1);
         if (tlen == 0 ||
             (tlen == 7 && strncmp(q1, "default", 7) == 0) ||
             (tlen == 6 && strncmp(q1, "public", 6) == 0)) {
+            free(resp);
             return 403;
         }
     }
+    free(resp);
     return 0;
 }
 
