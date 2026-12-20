@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------ */
 /* JS Obfuscator: strip comments, minify whitespace & hex strings     */
@@ -117,6 +122,7 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
     size_t r = 0;
     int in_single_comment = 0;
     int in_multi_comment = 0;
+    char last_sig = '\0';
 
     while (r < src_len) {
         char c = js_src[r];
@@ -127,6 +133,7 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
                 in_single_comment = 0;
                 if (w > 0 && out[w - 1] != '\n' && out[w - 1] != ';' && out[w - 1] != '{' && out[w - 1] != '}') {
                     out[w++] = '\n';
+                    last_sig = '\n';
                 }
             }
             r++;
@@ -152,6 +159,37 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
             } else if (next == '*') {
                 in_multi_comment = 1;
                 r += 2;
+                continue;
+            } else if (last_sig == '\0' || strchr("(,=:[!&|?{};\n+-*%^~<>", last_sig) != NULL) {
+                /* Regex literal: preserve intact without stripping comment sequences inside */
+                int in_char_class = 0;
+                out = ensure_cap(out, &cap, w + 16);
+                out[w++] = '/';
+                r++;
+                while (r < src_len) {
+                    out = ensure_cap(out, &cap, w + 16);
+                    char rc = js_src[r++];
+                    out[w++] = rc;
+                    if (rc == '\\') {
+                        if (r < src_len) out[w++] = js_src[r++];
+                        continue;
+                    }
+                    if (rc == '[') {
+                        in_char_class = 1;
+                        continue;
+                    }
+                    if (rc == ']') {
+                        in_char_class = 0;
+                        continue;
+                    }
+                    if (rc == '/' && !in_char_class) {
+                        break;
+                    }
+                    if (rc == '\n' || rc == '\r') {
+                        break;
+                    }
+                }
+                last_sig = '/';
                 continue;
             }
         }
@@ -180,95 +218,127 @@ char *arwe_obfuscate_js(const char *js_src, size_t src_len,
                 out[w++] = sc;
                 r++;
             }
+            last_sig = quote;
             continue;
         }
 
         /* Normal character */
         out = ensure_cap(out, &cap, w + 16);
         out[w++] = c;
+        if (!isspace((unsigned char)c) || c == '\n') {
+            last_sig = c;
+        }
         r++;
     }
 
     out = ensure_cap(out, &cap, w + 1);
     out[w] = '\0';
 
-    /* 2. BASE64 ENCAPSULATION & GLOBAL SCOPE BOOTSTRAPPER */
-    static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const char *payload_js = out;
-    size_t payload_len = w;
-
-    size_t b64_len = 4 * ((payload_len + 2) / 3);
-    char *b64 = (char *)malloc(b64_len + 1);
-    if (!b64) {
-        if (out_len) *out_len = w;
-        return out;
+    /* 2. ARWE Obfuscator v2: try real AST obfuscation via node + javascript-obfuscator (zero eval/new Function) */
+    static const char *ast_candidates[] = {
+        "/home/alexsanderalri/Documents/ALRIGROUP/APPS/arwe/tools/arwe_obfuscate_ast.mjs",
+        "tools/arwe_obfuscate_ast.mjs",
+        NULL
+    };
+    const char *helper = getenv("ARWE_OBFUSCATOR_HELPER");
+    if (!helper || !helper[0] || access(helper, R_OK) != 0) {
+        helper = NULL;
+        for (int i = 0; ast_candidates[i]; i++) {
+            if (access(ast_candidates[i], R_OK) == 0) {
+                helper = ast_candidates[i];
+                break;
+            }
+        }
     }
 
-    size_t bi = 0;
-    for (size_t i = 0; i < payload_len; i += 3) {
-        uint32_t octet_a = (unsigned char)payload_js[i];
-        uint32_t octet_b = (i + 1) < payload_len ? (unsigned char)payload_js[i + 1] : 0;
-        uint32_t octet_c = (i + 2) < payload_len ? (unsigned char)payload_js[i + 2] : 0;
-        uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;
+    char *payload = NULL;
+    size_t payload_len = 0;
 
-        b64[bi++] = b64_table[(triple >> 18) & 0x3F];
-        b64[bi++] = b64_table[(triple >> 12) & 0x3F];
-        b64[bi++] = (i + 1 < payload_len) ? b64_table[(triple >> 6) & 0x3F] : '=';
-        b64[bi++] = (i + 2 < payload_len) ? b64_table[triple & 0x3F] : '=';
+    if (helper) {
+        char in_tmpl[] = "/tmp/arwe_obf_in_XXXXXX";
+        char out_tmpl[] = "/tmp/arwe_obf_out_XXXXXX";
+        int in_fd = mkstemp(in_tmpl);
+        int out_fd = (in_fd >= 0) ? mkstemp(out_tmpl) : -1;
+        if (in_fd >= 0 && out_fd >= 0) {
+            size_t written = 0;
+            int write_ok = 1;
+            while (written < w) {
+                ssize_t nw = write(in_fd, out + written, w - written);
+                if (nw < 0) {
+                    if (errno == EINTR) continue;
+                    write_ok = 0;
+                    break;
+                }
+                written += (size_t)nw;
+            }
+            close(in_fd);
+            close(out_fd);
+            if (write_ok) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    char arg_node[] = "node";
+                    char *argv[] = { arg_node, (char *)helper, in_tmpl, out_tmpl, NULL };
+                    execvp("node", argv);
+                    _exit(127);
+                } else if (pid > 0) {
+                    int wstatus = 0;
+                    while (waitpid(pid, &wstatus, 0) < 0) {
+                        if (errno != EINTR) { wstatus = -1; break; }
+                    }
+                    if (wstatus >= 0 && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+                        FILE *rf = fopen(out_tmpl, "rb");
+                        if (rf) {
+                            fseek(rf, 0, SEEK_END);
+                            long fsz = ftell(rf);
+                            fseek(rf, 0, SEEK_SET);
+                            if (fsz > 0) {
+                                char *abuf = (char *)malloc((size_t)fsz + 1);
+                                if (abuf && fread(abuf, 1, (size_t)fsz, rf) == (size_t)fsz) {
+                                    abuf[fsz] = '\0';
+                                    payload = abuf;
+                                    payload_len = (size_t)fsz;
+                                } else {
+                                    free(abuf);
+                                }
+                            }
+                            fclose(rf);
+                        }
+                    }
+                }
+            }
+            unlink(in_tmpl);
+            unlink(out_tmpl);
+        } else {
+            if (in_fd >= 0) { close(in_fd); unlink(in_tmpl); }
+            if (out_fd >= 0) { close(out_fd); unlink(out_tmpl); }
+        }
     }
-    b64[bi] = '\0';
 
-    /* Bootstrapper com decodificação direta via atob / decodeURIComponent em escopo global */
-    char *bootstrapper = (char *)malloc(b64_len + 4096);
-    if (!bootstrapper) {
-        free(b64);
-        if (out_len) *out_len = w;
-        return out;
+    /* Fallback: comment-stripped JS preserving regex literals (ZERO eval / new Function, CSP script-src 'self' safe) */
+    if (!payload) {
+        payload = out;
+        payload_len = w;
+        out = NULL;
+    } else {
+        free(out);
+        out = NULL;
     }
 
-    int bst_len = snprintf(bootstrapper, b64_len + 4096,
-        "(function(_0xb64){"
-        "var _0xd64=function(_0xs){"
-        "try{"
-        "var _0xw=(typeof window!=='undefined')?window:globalThis;"
-        "var _0xb=_0xw['atob'](_0xs);"
-        "var _0xu='';"
-        "for(var _0xi=0;_0xi<_0xb.length;_0xi++){"
-        "_0xu+='%%'+('00'+_0xb.charCodeAt(_0xi).toString(16)).slice(-2);"
-        "}"
-        "return decodeURIComponent(_0xu);"
-        "}catch(_0xe){"
-        "return (typeof window!=='undefined'&&window['atob'])?window['atob'](_0xs):_0xs;"
-        "}"
-        "};"
-        "var _0xsrc=_0xd64(_0xb64);"
-        "if(typeof window!=='undefined'&&window['eval']){"
-        "(0,window['eval'])(_0xsrc);"
-        "}else{"
-        "(new Function(_0xsrc))();"
-        "}"
-        "})('%s');\n", b64);
-
-    free(b64);
-    free(out);
-
-    /* 3. ASSEMBLE FINAL FILE: Copyright Header + Bootstrapper */
-    size_t final_w = 0;
-    size_t final_cap = bst_len + header_len + 256;
+    /* 3. Assemble final output: ARWE Copyright Header + AST-obfuscated (or stripped) JS */
+    size_t final_cap = header_len + payload_len + 2;
     char *final_out = (char *)malloc(final_cap);
     if (!final_out) {
-        free(bootstrapper);
+        free(payload);
         return NULL;
     }
-
     memcpy(final_out, full_header, header_len);
-    final_w = header_len;
-
-    memcpy(final_out + final_w, bootstrapper, (size_t)bst_len);
-    final_w += (size_t)bst_len;
+    memcpy(final_out + header_len, payload, payload_len);
+    size_t final_w = header_len + payload_len;
+    if (final_w == 0 || final_out[final_w - 1] != '\n') {
+        final_out[final_w++] = '\n';
+    }
     final_out[final_w] = '\0';
-
-    free(bootstrapper);
+    free(payload);
 
     if (out_len) *out_len = final_w;
     return final_out;

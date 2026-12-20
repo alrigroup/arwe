@@ -50,6 +50,9 @@ typedef struct {
     char langs[ARWE_UNIT_MAX_LANGS][16];
     int  lang_count;
     int  obfuscate;
+    int  auth_tier;
+    int  auth_min_asal;
+    char auth_required_flags[256];
     char spa_routes[512];
     char copyright[4096];
 } arwe_unit_t;
