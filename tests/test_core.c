@@ -8,6 +8,10 @@
 
 /* Gates da Fase 0: config parser estrito + contêiner .arweb (CRC/offsets). */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -545,6 +549,28 @@ static void test_obfuscator(void) {
         "    return 'secret123';\n"
         "}\n";
 
+    /* Fail-closed test: invalid helper must return NULL (never plaintext or eval wrapper) */
+    {
+        const char *prev_helper = getenv("ARWE_OBFUSCATOR_HELPER");
+        char saved_helper[512];
+        int had_prev = 0;
+        if (prev_helper && prev_helper[0]) {
+            snprintf(saved_helper, sizeof(saved_helper), "%s", prev_helper);
+            had_prev = 1;
+        }
+        setenv("ARWE_OBFUSCATOR_HELPER", "/nonexistent/arwe_obfuscate_ast.mjs", 1);
+        size_t fail_len = 123;
+        char *fail_js = arwe_obfuscate_js(js_raw, strlen(js_raw), "Custom Unit License", &fail_len);
+        CHECK(fail_js == NULL, "fail-closed when AST helper unavailable");
+        CHECK(fail_len == 0, "fail-closed resets out_len to 0");
+        free(fail_js);
+        if (had_prev) {
+            setenv("ARWE_OBFUSCATOR_HELPER", saved_helper, 1);
+        } else {
+            unsetenv("ARWE_OBFUSCATOR_HELPER");
+        }
+    }
+
     size_t obf_len = 0;
     char *obf_js = arwe_obfuscate_js(js_raw, strlen(js_raw), "Custom Unit License", &obf_len);
     CHECK(obf_js != NULL, "js obfuscate ok");
@@ -559,22 +585,18 @@ static void test_obfuscator(void) {
         free(obf_js);
     }
 
-    /* WASM Obfuscation: dummy WASM with custom 'name' section */
-    /* Header: \0asm \1\0\0\0 */
-    /* Section 0 (Custom): size 6 -> name_len 4 "name" + payload "ab" */
+    /* WASM Obfuscation: strip custom 'name', 'producers', and 'sourceMappingURL' sections */
     uint8_t wasm_sample[] = {
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, /* header (8B) */
-        0x00, /* section 0 */
-        0x07, /* section length 7 */
-        0x04, /* name length 4 */
-        'n', 'a', 'm', 'e',
-        0x01, 0x02 /* payload */
+        0x00, 0x07, 0x04, 'n', 'a', 'm', 'e', 0x01, 0x02,
+        0x00, 0x0c, 0x09, 'p', 'r', 'o', 'd', 'u', 'c', 'e', 'r', 's', 0x01, 0x02,
+        0x00, 0x13, 0x10, 's', 'o', 'u', 'r', 'c', 'e', 'M', 'a', 'p', 'p', 'i', 'n', 'g', 'U', 'R', 'L', 0x01, 0x02
     };
     size_t wasm_sz = sizeof(wasm_sample);
     size_t out_wasm_sz = 0;
     int rc = arwe_obfuscate_wasm(wasm_sample, wasm_sz, &out_wasm_sz);
     CHECK(rc == 0, "wasm obfuscate ok");
-    CHECK(out_wasm_sz == 8, "debug custom section stripped to 8-byte header");
+    CHECK(out_wasm_sz == 8, "debug custom sections stripped to 8-byte header");
 }
 
 int main(void) {

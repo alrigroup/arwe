@@ -540,11 +540,17 @@ static int assemble_arweb(arwe_unit_t *u, const char *approot,
         if (u->obfuscate) {
             size_t obf_len = 0;
             char *obf_bridge = arwe_obfuscate_js(bridge, blen, u->copyright, &obf_len);
-            if (obf_bridge) {
+            if (!obf_bridge) {
                 free(bridge);
-                bridge = obf_bridge;
-                blen = obf_len;
+                for (int i = 0; i < sc; i++) free((void *)sections[i].data);
+                snprintf(err, (size_t)err_cap,
+                         "unit %s: AST obfuscation failed for arwe-engine.js (fail-closed)",
+                         u->name);
+                return -1;
             }
+            free(bridge);
+            bridge = obf_bridge;
+            blen = obf_len;
         } else {
             char hdr[4096];
             size_t hlen = arwe_format_copyright(hdr, sizeof(hdr), u->copyright);
@@ -592,11 +598,17 @@ static int assemble_arweb(arwe_unit_t *u, const char *approot,
             if (u->obfuscate) {
                 size_t obf_len = 0;
                 char *obf_js = arwe_obfuscate_js(js, jlen, u->copyright, &obf_len);
-                if (obf_js) {
+                if (!obf_js) {
                     free(js);
-                    js = obf_js;
-                    jlen = obf_len;
+                    for (int i = 0; i < sc; i++) free((void *)sections[i].data);
+                    snprintf(err, (size_t)err_cap,
+                             "unit %s: AST obfuscation failed for bundle.js (fail-closed)",
+                             u->name);
+                    return -1;
                 }
+                free(js);
+                js = obf_js;
+                jlen = obf_len;
             } else {
                 char hdr[4096];
                 size_t hlen = arwe_format_copyright(hdr, sizeof(hdr), u->copyright);

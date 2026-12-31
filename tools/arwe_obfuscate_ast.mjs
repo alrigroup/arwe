@@ -7,7 +7,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
@@ -16,29 +16,56 @@ const __dirname = dirname(__filename);
 
 async function loadObfuscator() {
   const candidates = [];
+
   if (process.env.ARWE_OBFUSCATOR_PATH) {
-    candidates.push(resolve(process.env.ARWE_OBFUSCATOR_PATH));
+    const p = resolve(process.env.ARWE_OBFUSCATOR_PATH);
+    candidates.push(p, join(p, 'dist', 'index.js'));
   }
+
+  if (process.env.NODE_PATH) {
+    for (const entry of process.env.NODE_PATH.split(delimiter)) {
+      if (entry) {
+        candidates.push(join(resolve(entry), 'javascript-obfuscator', 'dist', 'index.js'));
+      }
+    }
+  }
+
   candidates.push(
     join(__dirname, '..', 'node_modules', 'javascript-obfuscator', 'dist', 'index.js'),
     join(process.cwd(), 'node_modules', 'javascript-obfuscator', 'dist', 'index.js'),
-    join(process.cwd(), 'web', 'node_modules', 'javascript-obfuscator', 'dist', 'index.js'),
-    '/home/alexsanderalri/Documents/ALRIGROUP/APPS/opendocs.web/node_modules/javascript-obfuscator/dist/index.js'
+    join(process.cwd(), 'web', 'node_modules', 'javascript-obfuscator', 'dist', 'index.js')
   );
 
   for (const cand of candidates) {
     if (existsSync(cand)) {
-      const mod = await import(pathToFileURL(cand).href);
-      const obf = mod.default || mod;
-      if (obf && typeof obf.obfuscate === 'function') {
-        return obf;
+      try {
+        const mod = await import(pathToFileURL(cand).href);
+        const obf = mod.default || mod;
+        if (obf && typeof obf.obfuscate === 'function') {
+          return obf;
+        }
+      } catch {
+        // Try next candidate
       }
     }
   }
 
   // Fallback to standard Node module resolution
-  const mod = await import('javascript-obfuscator');
-  return mod.default || mod;
+  try {
+    const mod = await import('javascript-obfuscator');
+    const obf = mod.default || mod;
+    if (obf && typeof obf.obfuscate === 'function') {
+      return obf;
+    }
+  } catch {
+    // Handled below (fail closed)
+  }
+
+  console.error(
+    '[arwe-obf-v2] ERROR: javascript-obfuscator module not found ' +
+    '(install javascript-obfuscator or set ARWE_OBFUSCATOR_PATH / NODE_PATH).'
+  );
+  process.exit(3);
 }
 
 const args = process.argv.slice(2);
@@ -72,7 +99,7 @@ const result = JavaScriptObfuscator.obfuscate(rawCode, {
   target: 'browser',
 }).getObfuscatedCode();
 
-if (/\beval\s*\(|new\s+Function\s*\(/.test(result)) {
+if (/\beval\s*\(|new\s+Function\s*\(|(?:window|globalThis|self)\s*\[\s*['"]eval['"]\s*\]/.test(result)) {
   console.error('[arwe-obf-v2] REJECTED: obfuscated output contains eval() or new Function()');
   process.exit(2);
 }
@@ -81,7 +108,7 @@ if (/\beval\s*\(|new\s+Function\s*\(/.test(result)) {
 try {
   new vm.Script(result, { filename: inPath || 'bundle.obf.js' });
 } catch (err) {
-  const msg = String(err && err.message || '');
+  const msg = String((err && err.message) || '');
   if (!/Unexpected token '(export|import)'|Cannot use import statement/.test(msg)) {
     throw err;
   }
