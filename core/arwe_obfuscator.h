@@ -19,9 +19,11 @@ extern "C" {
 /* Format full combined copyright header (ARWE + Developer Custom) into out_buf. */
 size_t arwe_format_copyright(char *out_buf, size_t out_buf_cap, const char *custom_copyright);
 
-/* Strip comments, whitespaces and hex-encode string literals in JavaScript code.
+/* Obfuscate JavaScript using ARWE Obfuscator v2 (AST-level via javascript-obfuscator,
+   zero dynamic codegen, CSP script-src 'self' safe).
    Returns newly allocated string (must be freed with free()) and fills *out_len.
-   Returns NULL on memory error or invalid input. */
+   Fails closed (returns NULL and sets *out_len = 0) if AST obfuscation is
+   unavailable, fails, or on memory error / invalid input. */
 char *arwe_obfuscate_js(const char *js_src, size_t src_len,
                         const char *custom_copyright, size_t *out_len);
 
