@@ -8,7 +8,7 @@
     "version": "0.2.3",
     "license": "ARGLP",
     "status": "beta",
-    "updated_at": "2026-12-10T22:44:47.000Z",
+    "updated_at": "2027-01-02T15:11:03.000Z",
     "tags": [],
     "lead": "alexsanderalri"
   },
@@ -30,7 +30,7 @@
             },
             {
               "type": "paragraph",
-              "text": "Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP"
+              "text": "Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2027 | License: ARGLP"
             },
             {
               "type": "divider"
@@ -162,7 +162,7 @@
             {
               "type": "code",
               "language": "ini",
-              "code": "[app]\nname=my-app\nport=3055\nbind=127.0.0.1\ncopyright=Copyright (c) 2026 ALRI GROUP. All rights reserved.\n\n[arws]\ngateway=127.0.0.1:9500\nroute.host=myapp.localhost\nroute.path=/*\nroute.mode=production\n\n[unit:main]\nsource=web/\nentry=main.arhtml\ncompile=main.js\ncompile.lang=js\nobfuscate=yes\ncopyright=Proprietary Frontend Core - Unauthorized copying prohibited.\n\n[unit:calc]\nsource=units/c\ncompile=calc.wasm\ncompile.lang=c\nobfuscate=no"
+              "code": "[app]\nname=my-app\nport=3055\nbind=127.0.0.1\ncopyright=Copyright (c) 2027 ALRI GROUP. All rights reserved.\n\n[arws]\ngateway=127.0.0.1:9500\nroute.host=myapp.localhost\nroute.path=/*\nroute.mode=production\n\n[unit:main]\nsource=web/\nentry=main.arhtml\ncompile=main.js\ncompile.lang=js\nobfuscate=yes\ncopyright=Proprietary Frontend Core - Unauthorized copying prohibited.\n\n[unit:calc]\nsource=units/c\ncompile=calc.wasm\ncompile.lang=c\nobfuscate=no"
             },
             {
               "type": "heading",
@@ -415,7 +415,7 @@
             {
               "type": "code",
               "language": "javascript",
-              "code": "/* (c) 2026 ALRI GROUP. Proprietary Core. */\n(function(){\n    var _0x=['VGhpcyBpcyBjb25maWRlbnRpYWw...'];\n    var _d=atob(_0x[0]);\n    new Function(_d)();\n})();"
+              "code": "/* (c) 2027 ALRI GROUP. Proprietary Core. */\n(function(){\n    var _0x=['VGhpcyBpcyBjb25maWRlbnRpYWw...'];\n    var _d=atob(_0x[0]);\n    new Function(_d)();\n})();"
             },
             {
               "type": "divider"
@@ -639,7 +639,7 @@
             },
             {
               "type": "paragraph",
-              "text": "Document generated from source code analysis of ARWE v0.2.3. Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
+              "text": "Document generated from source code analysis of ARWE v0.2.3. Engineered by ALRI Development. Governed by ALRI GROUP © 2027 — All rights reserved. License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)"
             }
           ]
         }
@@ -647,8 +647,8 @@
     }
   ],
   "source": {
-    "docs_ref": "cc2cf1b8515d10c8404f88d1e83c9c0bc55e3e51",
-    "docs_updated_at": "2026-12-10T22:44:47.000Z",
+    "docs_ref": "d3bf5b4bf0750526c700b6471eff9541f5e072c3",
+    "docs_updated_at": "2027-01-02T15:11:03.000Z",
     "ownership": {
       "path": "alri-responsibility.arord",
       "sha256": "1d96a98b94dce64d0c0543999323216e185fb3cbc50a9fad689458f5ac955046"
