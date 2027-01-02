@@ -1,5 +1,5 @@
 /* ====================================================================
- * Copyright (c) 2026 ALRI Development. All rights reserved.
+ * Copyright (c) 2027 ALRI Development. All rights reserved.
  * ALRIOS Sovereign Operating System - Native AR-SDK Core
  * ==================================================================== */
 #ifndef ALRIOS_AR_SDK_H
