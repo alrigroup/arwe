@@ -144,7 +144,7 @@ for (int i = 0; i < count; i++) {
 Every new source or header file created must begin with:
 ```c
 /*
- * Copyright (c) 2026 ALRIGROUP and its affiliates.
+ * Copyright (c) 2027 ALRIGROUP and its affiliates.
  * Engineered and maintained by ALRI Development.
  *
  * This code is licensed under the ARGLP - ALRI GROUP LICENSE PERMISSIVE

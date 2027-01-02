@@ -54,7 +54,7 @@ ARWE is a core component of the [ALRIOS Operating System](https://github.com/alr
 
 ---
 
-<p align="center">© 2026 ALRI Group — All rights reserved.</p>
+<p align="center">© 2027 ALRI Group — All rights reserved.</p>
 
 ---
 
@@ -78,5 +78,5 @@ This project is licensed under the **ARGLP** (ALRI Group License Permissive) - s
     <source media="(prefers-color-scheme: light)" srcset="https://cdn.alrigroup.com/alridev_short-v-black.png">
     <img alt="ARD Seal" src="https://cdn.alrigroup.com/alridev_short-v-white.png" width="80">
   </picture><br>
-  <sub>© 2026 ALRI Group and its affiliates. Engineered by ALRI Development.</sub>
+  <sub>© 2027 ALRI Group and its affiliates. Engineered by ALRI Development.</sub>
 </p>

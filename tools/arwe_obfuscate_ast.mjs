@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Copyright (c) 2026 ALRIGROUP and its affiliates.
+ * Copyright (c) 2027 ALRIGROUP and its affiliates.
  *
  * ARWE Obfuscator v2 — CSP-Safe AST Obfuscation Helper
  * Uses javascript-obfuscator (BSD-2-Clause) with zero eval / new Function.

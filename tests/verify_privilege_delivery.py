@@ -158,7 +158,7 @@ name=priv-gate-test
 port=13029
 bind=127.0.0.1
 cache_busting=yes
-copyright=/* Copyright (c) 2026 ALRIGROUP. */
+copyright=/* Copyright (c) 2027 ALRIGROUP. */
 
 [auth]
 arauth_host=127.0.0.1

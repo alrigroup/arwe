@@ -2,7 +2,7 @@
 
 *ALRI Web Engine — Zero-Disk Container Runtime & WASM Engine*
 
-*Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2026 | License: ARGLP*
+*Version: 0.2.3 | Engineered by ALRI Development | Governed by ALRI GROUP © 2027 | License: ARGLP*
 
 ---
 
@@ -125,7 +125,7 @@ The declarative configuration file governing packaging, routing, and compilation
 name=my-app
 port=3055
 bind=127.0.0.1
-copyright=Copyright (c) 2026 ALRI GROUP. All rights reserved.
+copyright=Copyright (c) 2027 ALRI GROUP. All rights reserved.
 
 [arws]
 gateway=127.0.0.1:9500
@@ -234,7 +234,7 @@ typedef struct {
 **Purpose**: Protects intellectual property by transforming source JavaScript into self-executing Base64 bytecode wrappers:
 
 ```javascript
-/* (c) 2026 ALRI GROUP. Proprietary Core. */
+/* (c) 2027 ALRI GROUP. Proprietary Core. */
 (function(){
     var _0x=['VGhpcyBpcyBjb25maWRlbnRpYWw...'];
     var _d=atob(_0x[0]);
@@ -394,5 +394,5 @@ gcc -O2 \
 ---
 
 *Document generated from source code analysis of ARWE v0.2.3.*
-*Engineered by ALRI Development. Governed by ALRI GROUP © 2026 — All rights reserved.*
+*Engineered by ALRI Development. Governed by ALRI GROUP © 2027 — All rights reserved.*
 *License: ARGLP (ALRI GROUP LICENSE PERMISSIVE — Version 2)*
